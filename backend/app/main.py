@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from app.api.v1.auth import router as auth_router
 from app.api.v1.jobs import router as jobs_router
 from app.api.v1.ai import router as ai_router
+from app.services.card_task_adapter import AdapterNotConfiguredError
 from logging_config import configure_logging, describe_error
 
 configure_logging()
@@ -69,6 +70,17 @@ async def log_validation_error(request: Request, exc: RequestValidationError):
         ", ".join(fields) or "неизвестно",
     )
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
+
+
+@app.exception_handler(AdapterNotConfiguredError)
+async def adapter_not_configured(request: Request, exc: AdapterNotConfiguredError):
+    LOGGER.warning(
+        "Операция недоступна: метод=%s путь=%s причина=%s",
+        request.method,
+        request.url.path,
+        describe_error(exc),
+    )
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 @app.exception_handler(Exception)
