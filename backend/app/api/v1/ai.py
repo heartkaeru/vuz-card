@@ -21,6 +21,12 @@ from fastapi.responses import FileResponse, Response
 from pydantic import Field, HttpUrl, field_validator
 
 from database.demo1_store import DemoRepository
+from app.services.card_task_adapter import (
+    LocalCardTaskAdapter,
+    UnconfiguredSberCardTaskAdapter,
+    adapter_status,
+    configured_adapter_name,
+)
 from parser.config import SectionSpec, Settings, UniversityProfile
 from parser.main import UniversityParser
 from parser.public_http import public_site_session, public_url
@@ -69,9 +75,20 @@ def chat_user(credentials: HTTPAuthorizationCredentials | None = Depends(chat_be
 
 @lru_cache(maxsize=1)
 def get_repository():
+    adapter_name = configured_adapter_name()
+    if adapter_name == "sber":
+        return UnconfiguredSberCardTaskAdapter()
+    if adapter_name != "local":
+        raise HTTPException(500, "unsupported_card_task_adapter")
     default = Path(__file__).resolve().parents[3] / "output/mvp/registry.sqlite3"
     sqlite_path = Path(os.environ.get("VUZ_MVP_DB", str(default)))
-    return DemoRepository(sqlite_path)
+    return LocalCardTaskAdapter(DemoRepository(sqlite_path))
+
+
+@router.get("/card-task-adapter/status", summary="Статус адаптера карточек и заданий")
+def card_task_adapter_status():
+    """Report whether the selected local or future service adapter is configured."""
+    return adapter_status(get_repository())
 
 
 @lru_cache(maxsize=1)
