@@ -1055,6 +1055,7 @@ class UniversityParser:
         self.profile: UniversityProfile | None = None
         self._page_cache: dict[tuple[str, str], tuple[SourceDocument, BeautifulSoup]] = {}
         self._failed_urls: set[str] = set()
+        self._timed_out_urls: set[str] = set()
         self._documents: dict[tuple[str, str], SourceDocument] = {}
         self._leadership: list[Leadership] = []
         self._rector_profile_url: str = ""
@@ -1091,6 +1092,10 @@ class UniversityParser:
     def _cancelled(self) -> bool:
         event = getattr(self.client, "cancel_event", None)
         return event is not None and event.is_set()
+
+    def source_timed_out(self, url: str) -> bool:
+        """Whether this collection already failed to load a source due to a timeout."""
+        return canonical_url(url) in self._timed_out_urls
 
     # ------------------------------------------------------------------
     # Публичный API
@@ -1271,6 +1276,7 @@ class UniversityParser:
             self._store = None
         self._page_cache.clear()
         self._failed_urls.clear()
+        self._timed_out_urls.clear()
         self._documents.clear()
         self._leadership.clear()
         self._contacts.clear()
@@ -1837,6 +1843,8 @@ class UniversityParser:
                 f"{section}: {self.client.last_error or 'не удалось загрузить'} "
                 f"({canonical})"
             )
+            if re.search(r"Timeout|timed out|curl: \(28\)", self.client.last_error or "", re.I):
+                self._timed_out_urls.add(canonical)
             if self._cache is not None:
                 self._cache.set_failure(canonical, None, self.client.last_error)
             if self._store is not None:
@@ -3564,6 +3572,16 @@ class UniversityParser:
 
         if not self.settings.rector_lookup:
             return
+        degraded_site = self.source_timed_out(self._base_url) and sum(
+            is_same_domain(url, self._base_url) for url in self._timed_out_urls
+        ) >= 2
+        if degraded_site and not any(_is_rector_position(item.position or "") for item in self._leadership):
+            # The root and another official page timed out. Try the standard
+            # disclosure page before spending time guessing rector URLs.
+            managers = urljoin(self._base_url, "/sveden/managers/")
+            self._parse_section(SectionSpec(name="leadership", url=managers))
+            if self._cancelled():
+                return
         parsed_rector = next(
             (
                 item
@@ -3587,16 +3605,27 @@ class UniversityParser:
         if not self._base_url and not self._university_name and not self._short_name:
             return
         fetcher = StealthFetcher(
-            timeout=min(self.settings.timeout, 25.0),
+            timeout=min(self.settings.timeout, 8.0 if degraded_site else 25.0),
             enable_playwright=self.settings.enable_playwright,
             public_only=self._public_only(),
         )
         try:
             # Известный официальный сайт не ищем заново: поиск может вернуть
             # чужой сайт и подменить им домен вуза.
-            leader, site_url, rector_url = OfficialSiteDiscovery(fetcher).discover(
-                self._university_name, short_name=self._short_name, site_url=self._base_url
-            )
+            discovery = OfficialSiteDiscovery(fetcher)
+            if degraded_site:
+                known_pages = dict.fromkeys(self._failed_urls)
+                known_pages.update({url: soup for (url, section), (_, soup) in self._page_cache.items()
+                                    if section in {"homepage", "leadership", "contacts"}})
+                self._warnings.append("Основной сайт отвечает с таймаутами: поиск страницы ректора ограничен ссылками и веб-поиском.")
+                leader, site_url, rector_url = discovery.discover(
+                    self._university_name, short_name=self._short_name, site_url=self._base_url,
+                    known_pages=known_pages, skip_probes=True,
+                )
+            else:
+                leader, site_url, rector_url = discovery.discover(
+                    self._university_name, short_name=self._short_name, site_url=self._base_url,
+                )
         except Exception as exc:  # noqa: BLE001 - поиск не должен ронять сбор
             LOGGER.warning("Автопоиск ректора не удался: %s", exc)
             return

@@ -1,6 +1,8 @@
 import io
 import json
 from datetime import timedelta
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,6 +25,8 @@ class DemoProvider:
     model = "offline-api-test"
 
     async def complete(self, system, payload, schema):
+        if "proposed_action" in payload:
+            return '{"decision":"execute"}'
         if "fragments" in payload:
             return json.dumps({"facts": [{"subject": {"person_name": "Иванов Иван Иванович"},
                 "field": "appointment.position", "value": "Ректор",
@@ -31,6 +35,21 @@ class DemoProvider:
                      "fact_ids": [f["fact_id"] for f in payload["facts"]]}
         return json.dumps({"brief_sections": [{"title": "Руководство", "statements": [statement]}],
             "slides": [{"title": "Руководство и контакты", "theses": [statement]}], "questions": []})
+
+
+def scripted_tools(*calls):
+    """Controlled tool choices, independent of production language understanding."""
+    replies = iter(calls)
+
+    class ScriptedProvider(DemoProvider):
+        async def chat(self, messages, **options):
+            name, arguments = next(replies)
+            assert options["function_call"] == "auto"
+            return Choices(index=0, finish_reason="function_call", message=Messages(
+                role="assistant", function_call={"name": name, "arguments": arguments},
+            ))
+
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(ScriptedProvider())
 
 
 @pytest.fixture
@@ -88,6 +107,9 @@ def test_ai_collection_crawls_the_official_site(monkeypatch):
         def collect_pdf_documents(self, sources):
             return [], []
 
+        def source_timed_out(self, url):
+            return False
+
         def close(self):
             pass
 
@@ -111,6 +133,9 @@ def test_collection_replaces_existing_document_with_an_explicit_official_referen
 
         def collect_pdf_documents(self, sources):
             return [], []
+
+        def source_timed_out(self, url):
+            return False
 
         def close(self):
             pass
@@ -202,6 +227,47 @@ def test_export_uses_accepted_facts_after_draft_has_unsupported_number(api_clien
     assert "Иванов Иван Иванович" in text and "987654321" not in text
 
 
+@pytest.mark.parametrize("mode", ["repair", "invalid", "timeout"])
+def test_invalid_model_draft_is_repaired_or_rendered_from_accepted_facts(api_client, mode):
+    from app.services.llm.client import LLMError
+
+    client, repository, _ = api_client
+    _, run = collected(client)
+    run = client.post(f"/api/v1/ai/runs/{run['run_id']}/reviews", json=review_payload(run)).json()
+    calls = []
+
+    class MalformedDraftProvider(DemoProvider):
+        async def complete(self, system, payload, schema):
+            calls.append(payload)
+            if mode == "timeout":
+                raise LLMError("gigachat_timeout")
+            if mode == "repair" and len(calls) == 2:
+                assert "Предыдущий ответ" in system
+                return await super().complete(system, payload, schema)
+            return '{"invalid": "неподтверждённое утверждение 987654321"}'
+
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(MalformedDraftProvider())
+    response = client.post(f"/api/v1/ai/runs/{run['run_id']}/materials", json={
+        "expected_revision": run["revision"], "request_key": "invalid-draft",
+    })
+    job = repository.job(response.json()["job_id"])
+    assert job["status"] == "completed", job
+    assert len(calls) == (1 if mode == "timeout" else 2)
+    if len(calls) == 2:
+        assert calls[0] == calls[1]
+    result = job["result"]
+    draft, _ = repository.material(result["material_id"])
+    assert result["draft_provider"] == draft.run.provider == ("fixture" if mode == "repair" else "accepted-facts")
+    assert set(draft.sources) == {fact["fact_id"] for fact in run["facts"]}
+    assert "987654321" not in draft.model_dump_json()
+    if mode != "repair":
+        assert "по шаблону" in job["message"]
+        expected = "не соответствовал схеме" if mode == "invalid" else "не получен"
+        assert any(expected in warning for warning in draft.warnings)
+    for url in (result["download_url"], result["docx_download_url"]):
+        assert client.get(url).status_code == 200
+
+
 def test_ui_api_full_path_and_pptx_download(api_client):
     client, repository, calls = api_client
     card, run = collected(client)
@@ -253,6 +319,114 @@ def test_ui_api_full_path_and_pptx_download(api_client):
     }
     reports = client.get("/api/v1/ai/materials").json()
     assert len(reports) == 1 and reports[0]["stale"] is False
+
+
+def test_material_job_builds_and_downloads_both_formats(api_client):
+    client, repository, _ = api_client
+    card, run = collected(client)
+    run = client.post(f"/api/v1/ai/runs/{run['run_id']}/reviews", json=review_payload(run)).json()
+    response = client.post(f"/api/v1/ai/runs/{run['run_id']}/materials", json={
+        "expected_revision": run["revision"], "request_key": "both-formats",
+    })
+    assert response.status_code == 202, response.text
+    job = repository.job(response.json()["job_id"])
+    assert job["status"] == "completed", job
+    result = job["result"]
+    folder = repository.path.parent / "presentations"
+    pptx = folder / f"{result['material_id']}.pptx"
+    docx = folder / f"{result['material_id']}.docx"
+    assert pptx.is_file() and docx.is_file()
+    detail = client.get(f"/api/v1/ai/cards/{card['id']}").json()
+    assert detail["job"]["result"] == result
+    for path, url, media in (
+        (pptx, result["download_url"], "presentationml"),
+        (docx, result["docx_download_url"], "wordprocessingml"),
+    ):
+        download = client.get(url)
+        assert download.status_code == 200 and media in download.headers["content-type"]
+        assert download.content == path.read_bytes()
+    assert len(Presentation(str(pptx)).slides) > 0
+    with ZipFile(docx) as archive:
+        assert archive.testzip() is None
+        root = ET.fromstring(archive.read("word/document.xml"))
+        text = " ".join(root.itertext())
+    assert "Учебный пример" in text and "Иванов Иван Иванович" in text
+    assert all(fact["fact_id"] in text for fact in run["facts"])
+    assert "university.example" in text
+
+    # PDF form feeds and other control characters must not produce invalid XML.
+    from app.services.llm import docx_export
+    draft, _ = repository.material(result["material_id"])
+    draft.warnings.append("Страница\x0cотчёта\x0bпрочитана")
+    control_word = repository.path.parent / "control.docx"
+    docx_export.build_word_document(draft, control_word)
+    docx_export.validate_word_document(control_word)
+    with ZipFile(control_word) as archive:
+        assert "Страница отчёта прочитана" in " ".join(ET.fromstring(archive.read("word/document.xml")).itertext())
+
+    # A legacy item with a previously generated PPTX remains downloadable.
+    docx.unlink()
+    legacy = client.get(result["download_url"] + "?format=docx")
+    assert legacy.status_code == 200 and docx.is_file()
+    with ZipFile(io.BytesIO(legacy.content)) as archive:
+        assert archive.testzip() is None
+
+
+@pytest.mark.parametrize("raise_error", [True, False])
+def test_failed_word_assembly_fails_job_without_partial_report_and_can_retry(api_client, monkeypatch, raise_error):
+    from app.services.llm import docx_export
+
+    client, repository, _ = api_client
+    _, run = collected(client)
+    run = client.post(f"/api/v1/ai/runs/{run['run_id']}/reviews", json=review_payload(run)).json()
+    original = docx_export.build_word_document
+
+    def broken_word(draft, path):
+        path.write_bytes(b"incomplete")
+        if raise_error:
+            raise OSError("Word assembly failed")
+        return path
+
+    monkeypatch.setattr(docx_export, "build_word_document", broken_word)
+    url = f"/api/v1/ai/runs/{run['run_id']}/materials"
+    payload = {"expected_revision": run["revision"], "request_key": "broken-word"}
+    response = client.post(url, json=payload)
+    assert response.status_code == 202, response.text
+    job = repository.job(response.json()["job_id"])
+    assert job["status"] == "failed" and "material_id" not in job["result"]
+    assert client.get("/api/v1/ai/materials").json() == []
+    assert not list((repository.path.parent / "presentations").glob("*.pptx"))
+    assert not list((repository.path.parent / "presentations").glob("*.docx"))
+    monkeypatch.setattr(docx_export, "build_word_document", original)
+    retry = client.post(url, json={**payload, "request_key": "retry-word"}).json()
+    result = repository.job(retry["job_id"])
+    assert result["status"] == "completed", result
+    assert client.get(result["result"]["download_url"]).status_code == 200
+    assert client.get(result["result"]["docx_download_url"]).status_code == 200
+
+
+def test_review_during_word_assembly_invalidates_both_material_files(api_client, monkeypatch):
+    from app.services.llm import docx_export
+
+    client, repository, _ = api_client
+    _, run = collected(client)
+    run = client.post(f"/api/v1/ai/runs/{run['run_id']}/reviews", json=review_payload(run)).json()
+    original = docx_export.build_word_document
+
+    def word_with_new_revision(draft, path):
+        output = original(draft, path)
+        repository.mutate(run["run_id"], run["revision"], lambda current, db: None)
+        return output
+
+    monkeypatch.setattr(docx_export, "build_word_document", word_with_new_revision)
+    response = client.post(f"/api/v1/ai/runs/{run['run_id']}/materials", json={
+        "expected_revision": run["revision"], "request_key": "review-during-word",
+    })
+    job = repository.job(response.json()["job_id"])
+    assert job["status"] == "failed" and job["result"]["code"] == "facts_changed_during_generation"
+    assert client.get("/api/v1/ai/materials").json() == []
+    assert not list((repository.path.parent / "presentations").glob("*.pptx"))
+    assert not list((repository.path.parent / "presentations").glob("*.docx"))
 
 
 def test_pptx_recheck_renews_inherited_facts_after_explicit_source_confirmation(api_client):
@@ -387,7 +561,7 @@ def test_educational_match_uses_reviewed_profile_and_reaches_pptx(api_client):
     response = client.post(f"{base}/partnership-matches", json=params)
     assert response.status_code == 200, response.text
     matches = response.json()
-    assert [fact["fact_id"] for fact in calls[-1]["facts"]] == ["education-fact"]
+    assert [fact["fact_id"] for fact in calls[-1]["facts"]] == ["fact_1"]
     assert calls[-1]["meeting"]["goal"] == "Обучение преподавателей"
     assert {"edutoria", "sber-payroll", "sber-campus-card", "sber-health-corporate"}.isdisjoint(
         item["id"] for item in calls[-1]["catalog"]
@@ -510,6 +684,59 @@ def test_card_chat_reads_current_accepted_facts_and_isolates_history(api_client,
     assert len(client.get(path, headers=headers).json()) == 3
 
 
+def test_biography_follow_up_recovers_from_wrong_section_and_plain_text(api_client, monkeypatch):
+    client, repository, _ = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    card, run = collected(client)
+    path = f"/api/v1/ai/cards/{card['id']}/chat"
+
+    def add_biography(research, _):
+        base = research.facts[0]
+        for fid, field, value in [("education-one", FactField.EDUCATION, "Учебный техникум"),
+                                  ("education-two", FactField.EDUCATION, "Технический институт"),
+                                  ("pending-career", FactField.CAREER, "Непринятая должность")]:
+            research.facts.append(base.model_copy(update={"fact_id": fid, "field": field, "value": value,
+                "evidence": [base.evidence[0].model_copy(update={"quote": value})]}))
+
+    run = repository.mutate(run["run_id"], run["revision"], add_biography).model_dump(mode="json")
+    review = review_payload(run)
+    review["decisions"] = [d for d in review["decisions"] if d["fact_id"] != "pending-career"]
+    assert client.post(f"/api/v1/ai/runs/{run['run_id']}/reviews", json=review).status_code == 200
+    calls = []
+    after_revision = False
+
+    class BiographyProvider(DemoProvider):
+        async def chat(self, messages, **options):
+            calls.append(options["function_call"])
+            if options["function_call"] == "auto":
+                arguments = ({"section": "biography", "fields": ["person.education"]} if after_revision
+                             else {"section": "profile", "person": "Иванов Иван Иванович"})
+                return Choices(index=0, finish_reason="function_call", message=Messages(role="assistant", function_call={
+                    "name": "read_card", "arguments": arguments}))
+            facts = json.loads(messages[-1]["content"])["facts"]
+            assert {f["value"] for f in facts} >= {"Учебный техникум", "Технический институт"}
+            assert all(f["field"].startswith("person.") for f in facts)
+            return Choices(index=0, finish_reason="stop", message=Messages(role="assistant", content="Нет информации."))
+
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(BiographyProvider())
+    assert client.post(path, headers=headers, json={"message": "Кто руководит вузом?"}).status_code == 200
+    response = client.post(path, headers=headers, json={"message": "Где он учился?"})
+    assert response.status_code == 200, response.text
+    answer = response.json()["answer"]
+    assert "Учебный техникум" in answer["text"] and "Технический институт" in answer["text"]
+    assert "Непринятая должность" not in answer["text"]
+    assert {s["fact_id"] for s in answer["sources"]} >= {"education-one", "education-two"}
+    assert calls == ["auto", "none", "none"]
+    after_revision = True
+    current = repository.get(run["run_id"])
+    repository.mutate(current.run_id, current.revision, lambda current, db: None)
+    renewed = client.post(path, headers=headers, json={"message": "Где он учился?"})
+    assert renewed.status_code == 200
+    assert {s["fact_id"] for s in renewed.json()["answer"]["sources"]} == {"education-one", "education-two"}
+    assert calls[-1] == "auto" and len(calls) == 4
+
+
 def test_card_chat_guides_user_and_refreshes_the_open_card(api_client, monkeypatch):
     client, repository, calls = api_client
     monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
@@ -540,7 +767,7 @@ def test_card_chat_guides_user_and_refreshes_the_open_card(api_client, monkeypat
     tool, arguments = "refresh_card", {"website": "https://other.example"}
     request = {"message": "Сверь данные этого вуза с официальным сайтом", "request_key": "chat-refresh"}
     invalid = client.post(path, headers=headers, json=request)
-    assert invalid.status_code == 502 and invalid.json()["detail"] == "invalid_chat_tool_call"
+    assert invalid.status_code == 200 and invalid.json()["answer"]["action_result"]["status"] == "needs_clarification"
     assert repository.card_job(card["id"]) is None
 
     arguments = {}
@@ -581,7 +808,7 @@ def test_card_chat_guides_user_and_refreshes_the_open_card(api_client, monkeypat
     assert job_after_review["status"] == "completed" and job_after_review["job_id"] != job["job_id"]
     assert calls == ["https://university.example", "https://university.example"]
     updated_head = client.post(path, headers=headers, json={"message": "Кто руководит вузом?"}).json()["answer"]
-    assert updated_head == head
+    assert updated_head["text"] == head["text"] and updated_head["sources"] == head["sources"]
 
 
 @pytest.mark.parametrize("async_registry", [False, True], ids=["sqlite", "async-registry"])
@@ -602,8 +829,23 @@ def test_chat_scopes_refresh_and_resolves_registry_abbreviations(api_client, mon
 
     class RefreshProvider(DemoProvider):
         async def chat(self, messages, **options):
+            question = messages[-1]["content"]
+            cases = {
+                "Как обновить данные?": ("guide_workflow", {"topic": "collection"}),
+                "Подскажи, как запустить сбор": ("guide_workflow", {"topic": "collection"}),
+                "Пока не обновляй данные": ("clarify_request", {"reason": "request_unclear"}),
+                "Обнови сведения о Северном технологическом институте": ("refresh_card", {"institution_name": "Северный технологический институт"}),
+                "Можешь показать принятые сведения?": ("read_card", {"section": "leadership"}),
+                "Найди карточку БГУ?": ("find_cards", {"query": "БГУ"}),
+            }
+            if question == "Обнови сведения о МИФИ":
+                tool, arguments = (("refresh_card", {"institution_name": "МИФИ"})
+                                   if "refresh_card" in {item["name"] for item in options["functions"]}
+                                   else ("find_cards", {"query": "МИФИ"}))
+            else:
+                tool, arguments = cases.get(question, ("refresh_card", {}))
             return Choices(index=0, finish_reason="function_call", message=Messages(
-                role="assistant", function_call={"name": "refresh_card", "arguments": {}},
+                role="assistant", function_call={"name": tool, "arguments": arguments},
             ))
 
     app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(RefreshProvider())
@@ -668,14 +910,8 @@ def test_chat_asks_to_confirm_short_name_before_creating_card(api_client, monkey
     initial_cards = len(repository.cards())
     monkeypatch.setattr("app.api.v1.ai.resolve_site", lambda name: "https://mpei.example/" if name == "МЭИ" else "")
 
-    class IntakeProvider(DemoProvider):
-        async def complete(self, system, payload, schema):
-            if "options" in payload:
-                assert payload["reply"] == "Да, именно этот"
-                return '{"action":"confirm","option":1}'
-            return await super().complete(system, payload, schema)
-
-    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(IntakeProvider())
+    scripted_tools(("collect_card", {"name": "МЭИ"}),
+                   ("resolve_intake", {"action": "confirm", "option": 1}))
     request = client.post(path, headers=headers, json={"message": "Не по этому университету. Создай карточку МЭИ"})
     assert request.status_code == 200, request.text
     assert request.json()["answer"]["intake_options"][0]["name"] == "МЭИ"
@@ -697,6 +933,9 @@ def test_chat_requires_selection_between_registry_matches(api_client, monkeypatc
     first = repository.create_card("Байкальский государственный университет", "Иркутск", "https://bgu.example")
     second = repository.create_card("Бурятский государственный университет", "Улан-Удэ", "https://bsu.example")
 
+    scripted_tools(("collect_card", {"name": "бгу"}),
+                   ("resolve_intake", {"action": "confirm"}),
+                   ("resolve_intake", {"action": "select", "option": 1, "choice_quote": "1"}))
     reply = client.post(path, headers=headers, json={"message": "Создай карточку бгу"}).json()["answer"]
     options = reply["intake_options"]
     assert {item["city"] for item in options} == {"Иркутск", "Улан-Удэ"}
@@ -704,10 +943,12 @@ def test_chat_requires_selection_between_registry_matches(api_client, monkeypatc
     reply = client.post(path, headers=headers, json={"message": "Да"}).json()["answer"]
     assert reply["intake_options"] == options and calls == []
 
-    choice = next(index for index, item in enumerate(options, 1) if item["name"] == first["name"])
+    choice = 1
+    selected_card = next(card for card in (first, second) if card["name"] == options[0]["name"])
+    unselected_card = second if selected_card == first else first
     confirmed = client.post(path, headers=headers, json={"message": str(choice)}).json()["answer"]
-    assert confirmed["cards"][0]["id"] == first["id"]
-    assert repository.card_job(first["id"]) and repository.card_job(second["id"]) is None
+    assert confirmed["cards"][0]["id"] == selected_card["id"]
+    assert repository.card_job(selected_card["id"]) and repository.card_job(unselected_card["id"]) is None
 
 
 def test_chat_requests_name_or_site_for_unknown_short_name(api_client, monkeypatch):
@@ -717,6 +958,7 @@ def test_chat_requests_name_or_site_for_unknown_short_name(api_client, monkeypat
     path = "/api/v1/ai/chat/general"
     monkeypatch.setattr("app.api.v1.ai.resolve_site", lambda name: "")
 
+    scripted_tools(("collect_card", {"name": "ФВВ"}))
     response = client.post(path, headers=headers, json={"message": "Создай карточку ФВВ"})
 
     assert response.status_code == 200, response.text
@@ -732,19 +974,9 @@ def test_general_chat_keeps_missing_card_and_goal_through_confirmation(api_clien
     question = "Собери материал для презентации об УрФУ в Екатеринбурге"
     monkeypatch.setattr("app.api.v1.ai.resolve_site", lambda name: "https://urfu.example" if name == "УрФУ Екатеринбург" else "")
 
-    class IntakeProvider(DemoProvider):
-        async def chat(self, messages, **options):
-            return Choices(index=0, finish_reason="function_call", message=Messages(
-                role="assistant", function_call={"name": "find_cards", "arguments": {"query": "УрФУ Екатеринбург"}},
-            ))
-
-        async def complete(self, system, payload, schema):
-            if payload.get("reply") == "Создай её":
-                assert payload["missing_card"] == "УрФУ Екатеринбург"
-                return '{"action":"create"}'
-            return await super().complete(system, payload, schema)
-
-    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(IntakeProvider())
+    scripted_tools(("find_cards", {"query": "УрФУ Екатеринбург"}),
+                   ("resolve_intake", {"action": "create_missing"}),
+                   ("resolve_intake", {"action": "confirm", "option": 1}))
     path = "/api/v1/ai/chat/general"
     assert client.post(path, headers=headers, json={"message": question}).json()["answer"]["intake_goal"] == question
     option, = client.post(path, headers=headers, json={"message": "Создай её"}).json()["answer"]["intake_options"]
@@ -761,6 +993,8 @@ def test_card_chat_matches_partnership_after_review_and_goal_clarification(api_c
     card, run = collected(client)
     path = f"/api/v1/ai/cards/{card['id']}/chat"
     question = "Что предложить на встрече?"
+    specific_question = "Что Сбер может предложить этому университету для сотрудничества в области подготовки кадров и научных исследований?"
+    broad_question = "Подойдут любые подходящие варианты"
     value = "Вуз готовит бакалавров по программной инженерии"
     seen_goals = []
     matches = [{
@@ -788,6 +1022,10 @@ def test_card_chat_matches_partnership_after_review_and_goal_clarification(api_c
             assert any(tool["name"] == "recommend_partnership" for tool in options["functions"])
             if messages[-1]["content"] == question:
                 goal = "Обучение сотрудников"
+            elif messages[-1]["content"] == specific_question:
+                goal = "сотрудничество в области подготовки кадров и научных исследований"
+            elif messages[-1]["content"] == broad_question:
+                goal = ""
             else:
                 goal = "стажировки для студентов"
                 assert "Какая цель встречи" in messages[-2]["content"]
@@ -796,7 +1034,7 @@ def test_card_chat_matches_partnership_after_review_and_goal_clarification(api_c
             ))
 
         async def complete(self, system, payload, schema):
-            assert {fact["fact_id"] for fact in payload["facts"]} == {"program-fact", "city-fact"}
+            assert {fact["fact_id"] for fact in payload["facts"]} == {"fact_1", "fact_2"}
             seen_goals.append(payload["meeting"]["goal"])
             return json.dumps({"matches": matches})
 
@@ -832,6 +1070,15 @@ def test_card_chat_matches_partnership_after_review_and_goal_clarification(api_c
     client.post(path, headers=headers, json={"message": question})
     empty = client.post(path, headers=headers, json={"message": "Хотим обсудить стажировки для студентов."}).json()["answer"]
     assert "пока нет предложений" in empty["text"] and empty["sources"] == []
+    specific = client.post(path, headers=headers, json={"message": specific_question}).json()["answer"]
+    assert "пока нет предложений" in specific["text"]
+    assert seen_goals[-1] == "сотрудничество в области подготовки кадров и научных исследований"
+    ask = client.post(path, headers=headers, json={"message": question}).json()["answer"]
+    assert "Какая цель встречи" in ask["text"]
+    broad = client.post(path, headers=headers, json={"message": broad_question}).json()["answer"]
+    assert "пока нет предложений" in broad["text"] and seen_goals[-1] == broad_question
+    follow_up = client.post(path, headers=headers, json={"message": broad_question}).json()["answer"]
+    assert "пока нет предложений" in follow_up["text"] and seen_goals[-1] == broad_question
 
 
 def test_refresh_is_idempotent_and_sources_are_not_recollected(api_client):
@@ -892,6 +1139,104 @@ def test_chat_edit_requires_owner_confirmation_and_current_revision(api_client, 
     assert client.get(path, headers=headers).json()[0]["answer"]["edit"]["status"] == "applied"
 
 
+def test_chat_timeout_cancels_stalled_model_before_any_action(api_client, monkeypatch):
+    import asyncio
+
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    monkeypatch.setattr("app.api.v1.ai.CHAT_MODEL_TIMEOUT", 0.05)
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    cancelled = []
+
+    class StalledProvider(DemoProvider):
+        async def chat(self, messages, **options):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(True)
+
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(StalledProvider())
+    response = client.post("/api/v1/ai/chat/general", headers=headers, json={"message": "Что ты умеешь?"})
+    assert response.status_code == 502 and response.json()["detail"] == "gigachat_timeout"
+    assert cancelled == [True] and not calls and not repository.cards()
+    assert not repository.general_chat_history("employee", 20)
+
+
+def test_stalled_site_discovery_returns_controlled_error_before_card_creation(api_client, monkeypatch):
+    from threading import Event
+
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    monkeypatch.setattr("app.api.v1.ai.SITE_DISCOVERY_TIMEOUT", 0.1)
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    started, release, finished = Event(), Event(), Event()
+
+    class IntakeProvider(DemoProvider):
+        async def chat(self, messages, **options):
+            return Choices(index=0, finish_reason="function_call", message=Messages(
+                role="assistant", function_call={"name": "collect_card", "arguments": {
+                    "name": "Учебный университет",
+                }},
+            ))
+
+    def resolve_site(name):
+        started.set()
+        try:
+            release.wait(5)
+            return "https://university.example"
+        finally:
+            finished.set()
+
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(IntakeProvider())
+    monkeypatch.setattr("app.api.v1.ai.resolve_site", resolve_site)
+    try:
+        response = client.post("/api/v1/ai/chat/general", headers=headers,
+                               json={"message": "Собери информацию о Учебном университете"})
+        assert started.is_set() and not finished.is_set()
+        assert response.status_code == 502 and response.json()["detail"] == "official_site_discovery_failed"
+        assert not repository.cards() and not calls
+        assert not repository.general_chat_history("employee", 20)
+    finally:
+        release.set()
+        assert finished.wait(2)
+    assert not repository.cards() and not calls
+
+
+def test_chat_reuses_known_institution_website_without_discovery(api_client, monkeypatch):
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    card = repository.create_card("Северный технический университет", "Город N", "https://university.example")
+    scripted_tools(("collect_card", {"name": "Северного технического университета"}))
+
+    def unexpected_search(name):
+        pytest.fail(f"Unnecessary site discovery: {name}")
+
+    monkeypatch.setattr("app.api.v1.ai.resolve_site", unexpected_search)
+    response = client.post("/api/v1/ai/chat/general", headers=headers,
+                           json={"message": "Собери информацию о Северном техническом университете"})
+    assert response.status_code == 200, response.text
+    answer = response.json()["answer"]
+    assert answer["action_result"]["card_id"] == card["id"]
+    assert calls == [card["website"]] and len(repository.cards()) == 1
+
+
+def test_chat_does_not_choose_between_same_named_institutions(api_client, monkeypatch):
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    name = "Гуманитарный колледж"
+    for city, website in [("Томск", "https://first.example"), ("Омск", "https://second.example")]:
+        repository.create_card(name, city, website)
+    scripted_tools(("collect_card", {"name": name}))
+    response = client.post("/api/v1/ai/chat/general", headers=headers,
+                           json={"message": f"Собери информацию о {name}"})
+    assert response.status_code == 200, response.text
+    answer = response.json()["answer"]
+    assert {item["city"] for item in answer["intake_options"]} == {"Томск", "Омск"}
+    assert not calls and len(repository.cards()) == 2
+
+
 def test_general_chat_keeps_its_own_context_and_starts_collection(api_client, monkeypatch):
     client, repository, calls = api_client
     monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
@@ -902,7 +1247,7 @@ def test_general_chat_keeps_its_own_context_and_starts_collection(api_client, mo
 
     class GeneralProvider(DemoProvider):
         async def chat(self, messages, **options):
-            assert {tool["name"] for tool in options["functions"]} == {"find_cards", "collect_card"}
+            assert {"find_cards", "collect_card", "guide_workflow", "clarify_request"} <= {tool["name"] for tool in options["functions"]}
             current = messages[-1]["content"]
             if current == question:
                 call = {"name": "find_cards", "arguments": {"query": "Иркутск"}}
@@ -913,10 +1258,8 @@ def test_general_chat_keeps_its_own_context_and_starts_collection(api_client, mo
                 }}
             else:
                 assert messages[1]["content"] == question
-                assert "Первый вуз (Иркутск)" in messages[2]["content"]
-                return Choices(index=0, finish_reason="stop", message=Messages(
-                    role="assistant", content="Откройте карточку нужного вуза.",
-                ))
+                assert "Первый вуз" in messages[0]["content"]
+                call = {"name": "guide_workflow", "arguments": {"topic": "card"}}
             return Choices(index=0, finish_reason="function_call",
                            message=Messages(role="assistant", function_call=call))
 
@@ -996,6 +1339,225 @@ def test_chat_collects_new_card_and_reuses_it_on_retry(api_client, monkeypatch):
     invalid = client.post(path, headers=headers, json={"message": "Собери Учебный университет http://127.0.0.1"})
     assert invalid.status_code == 422 and invalid.json()["detail"] == "public_website_required"
     assert len(repository.cards()) == 1 and len(calls) == 1
+
+
+@pytest.mark.parametrize("scope", ["general", "card", "intake"])
+@pytest.mark.parametrize("recovers", [True, False])
+def test_creation_requires_a_tool_call_even_when_model_claims_success(api_client, monkeypatch, scope, recovers):
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    path = f"/api/v1/ai/chat/{scope}"
+    if scope == "card":
+        opened = repository.create_card("Открытый университет", "", "https://opened.example")
+        path = f"/api/v1/ai/cards/{opened['id']}/chat"
+    initial_ids = {card["id"] for card in repository.cards()}
+    model_calls = []
+    false_success = "Готово! Карточка создана, сведения уже собраны."
+
+    class ClaimingProvider(DemoProvider):
+        async def chat(self, messages, **options):
+            model_calls.append(options)
+            if len(model_calls) == 2:
+                assert options["function_call"] == "auto"
+                if recovers:
+                    return Choices(index=0, finish_reason="function_call", message=Messages(
+                        role="assistant", function_call={"name": "collect_card", "arguments": {
+                            "name": "Северный технический университет", "website": "https://north.example",
+                        }},
+                    ))
+            return Choices(index=0, finish_reason="stop", message=Messages(
+                role="assistant", content=false_success,
+            ))
+
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(ClaimingProvider())
+    response = client.post(path, headers=headers, json={
+        "message": "Создай карточку Северный технический университет https://north.example", "request_key": "create-once",
+    })
+    assert response.status_code == 200, response.text
+    assert len(model_calls) == 2
+    assert false_success not in response.text
+    if recovers:
+        card = (response.json()["answer"]["cards"][0] if scope == "general"
+                else response.json()["collection"]["card"])
+        assert card["id"] not in initial_ids
+        assert repository.card(card["id"])["name"] == "Северный технический университет"
+        assert repository.card_job(card["id"])["status"] == "completed"
+        assert calls == ["https://north.example"]
+    else:
+        text = response.json()["message"] if scope == "intake" else response.json()["answer"]["text"]
+        assert ("Карточка не создана" if scope == "intake" else "Действие не выполнено") in text
+        assert {card["id"] for card in repository.cards()} == initial_ids
+        assert calls == []
+
+
+@pytest.mark.parametrize("scope", ["general", "card"])
+def test_failed_creation_confirmation_never_saves_a_success_message(api_client, monkeypatch, scope):
+    from app.services.llm.workflow_models import WorkflowError
+
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    opened = repository.create_card("Открытый университет", "", "https://opened.example")
+    pending = {"text": "Подтвердите выбранное учреждение.", "sources": [], "intake_options": [{
+        "name": "Северный технический университет", "city": "", "website": "https://north.example",
+    }]}
+    if scope == "general":
+        path = "/api/v1/ai/chat/general"
+        repository.save_general_chat_turn("employee", None, "Создай карточку", pending)
+        history = lambda: repository.general_chat_history("employee", 20)
+    else:
+        path = f"/api/v1/ai/cards/{opened['id']}/chat"
+        repository.save_chat_turn(opened["id"], "employee", None, None, None, "Создай карточку", pending)
+        history = lambda: repository.chat_snapshot(opened["id"], "employee", 20)[2]
+
+    def failed_save(*args, **kwargs):
+        raise WorkflowError("card_save_failed")
+
+    monkeypatch.setattr(repository, "start_card_intake", failed_save)
+    scripted_tools(("resolve_intake", {"action": "confirm", "option": 1}))
+    response = client.post(path, headers=headers, json={"message": "Да"})
+    assert response.status_code == 409, response.text
+    assert "Запускаю сбор" not in json.dumps(history(), ensure_ascii=False)
+    assert len(repository.cards()) == 1 and calls == []
+
+
+@pytest.mark.parametrize("scope", ["general", "card"])
+@pytest.mark.parametrize("message", [
+    "Как создать карточку Северный технический университет?",
+    "Не создавай карточку Северный технический университет",
+    "Покажи пример. Создай карточку МЭИ",
+])
+def test_semantic_explanation_choices_never_execute_a_collection(api_client, monkeypatch, scope, message):
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    path = "/api/v1/ai/chat/general"
+    if scope == "card":
+        opened = repository.create_card("Открытый университет", "", "https://opened.example")
+        path = f"/api/v1/ai/cards/{opened['id']}/chat"
+    before = repository.cards()
+    scripted_tools(("guide_workflow", {"topic": "collection"}))
+    response = client.post(path, headers=headers, json={"message": message})
+    assert response.status_code == 200, response.text
+    assert response.json()["answer"]["sources"] == []
+    assert repository.cards() == before and calls == []
+
+
+@pytest.mark.parametrize("bad_reply", ["wrong_tool", "invalid_args", "missing_name", "ungrounded_name", "model_failure"])
+@pytest.mark.parametrize("scope", ["general", "card"])
+def test_invalid_creation_call_cannot_refresh_an_open_card_or_create_a_fake_one(api_client, monkeypatch, bad_reply, scope):
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    opened = repository.create_card("Открытый университет", "", "https://opened.example")
+    path = "/api/v1/ai/chat/general" if scope == "general" else f"/api/v1/ai/cards/{opened['id']}/chat"
+
+    class InvalidProvider(DemoProvider):
+        async def chat(self, messages, **options):
+            assert options["function_call"] == "auto"
+            if bad_reply == "model_failure":
+                from app.services.llm.client import LLMError
+                raise LLMError("gigachat_timeout")
+            call = {
+                "wrong_tool": {"name": "delete_everything", "arguments": {}},
+                "invalid_args": {"name": "collect_card", "arguments": {"unexpected": True}},
+                "missing_name": {"name": "collect_card", "arguments": {"name": "карточку"}},
+                "ungrounded_name": {"name": "collect_card", "arguments": {"name": "Выдуманный институт"}},
+            }[bad_reply]
+            return Choices(index=0, finish_reason="function_call", message=Messages(
+                role="assistant", function_call=call, content="Карточка создана.",
+            ))
+
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(InvalidProvider())
+    response = client.post(path, headers=headers, json={"message": "Создай карточку Северный технический университет"})
+    if bad_reply == "model_failure":
+        assert response.status_code == 502 and response.json()["detail"] == "gigachat_timeout"
+    else:
+        assert response.status_code == 200, response.text
+        assert "Действие не выполнено" in response.json()["answer"]["text"]
+    assert len(repository.cards()) == 1 and repository.card_job(opened["id"]) is None and calls == []
+
+
+@pytest.mark.parametrize("scope", ["general", "card"])
+def test_creation_recovered_by_semantic_retry_keeps_request_idempotent(api_client, monkeypatch, scope):
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    path = "/api/v1/ai/chat/general"
+    if scope == "card":
+        opened = repository.create_card("Открытый университет", "", "https://opened.example")
+        path = f"/api/v1/ai/cards/{opened['id']}/chat"
+    initial_count = len(repository.cards())
+
+    class RecoveringProvider(DemoProvider):
+        calls = 0
+
+        async def chat(self, messages, **options):
+            self.calls += 1
+            assert options["function_call"] == "auto"
+            if self.calls == 1:
+                return Choices(index=0, finish_reason="stop", message=Messages(role="assistant", content="Готово!"))
+            return Choices(index=0, finish_reason="function_call", message=Messages(
+                role="assistant", function_call={"name": "collect_card", "arguments": {
+                    "name": "Северный технический университет", "website": "https://north.example",
+                }},
+            ))
+
+    provider = RecoveringProvider()
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(provider)
+    payload = {"message": "Заведи карточку Северный технический университет https://north.example", "request_key": "same"}
+    for _ in range(2):
+        response = client.post(path, headers=headers, json=payload)
+        assert response.status_code == 200, response.text
+    assert len(repository.cards()) == initial_count + 1 and calls == ["https://north.example"]
+
+
+@pytest.mark.parametrize("model_reply", ["inflected_name", "invented_name", "unrepairable_name", "plain_success"])
+def test_general_collection_in_natural_language_handles_case_forms_and_invalid_names(api_client, monkeypatch, model_reply):
+    client, repository, calls = api_client
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-chat-key-used-only-for-this-test")
+    headers = {"Authorization": f"Bearer {create_access_token('employee')[0]}"}
+    question = "Собери мне информацию об Уральском Лесотехническом университете в Екатеринбурге."
+    model_calls, queries = [], []
+
+    class CaseProvider(DemoProvider):
+        async def chat(self, messages, **options):
+            model_calls.append(options["function_call"])
+            if model_reply == "plain_success" and len(model_calls) == 1:
+                return Choices(index=0, finish_reason="stop", message=Messages(
+                    role="assistant", content="Готово! Карточка создана.",
+                ))
+            if model_reply == "unrepairable_name":
+                name = "Другой университет"
+            elif model_reply == "invented_name" and len(model_calls) == 1:
+                name = "Уральский государственный Лесотехнический университет"
+            else:
+                name = "Уральский Лесотехнический университет"
+            return Choices(index=0, finish_reason="function_call", message=Messages(
+                role="assistant", function_call={"name": "collect_card", "arguments": {
+                    "name": name, "city": "Екатеринбург",
+                }},
+            ))
+
+    def resolve(name):
+        queries.append(name)
+        return "https://university.example"
+
+    monkeypatch.setattr("app.api.v1.ai.resolve_site", resolve)
+    app.dependency_overrides[get_pipeline] = lambda: AssistantPipeline(CaseProvider())
+    response = client.post("/api/v1/ai/chat/general", headers=headers, json={"message": question})
+    assert response.status_code == 200, response.text
+    if model_reply == "unrepairable_name":
+        assert "Действие не выполнено" in response.json()["answer"]["text"]
+        assert not repository.cards() and not queries and not calls
+    else:
+        card, = response.json()["answer"]["cards"]
+        assert card["city"] == "Екатеринбург"
+        assert card["name"] == "Уральский Лесотехнический университет"
+        assert queries == ["Уральский Лесотехнический университет Екатеринбург"]
+        assert calls == ["https://university.example"]
+    assert model_calls == (["auto"] if model_reply == "inflected_name" else ["auto", "auto"])
 
 
 def test_actualization_http_preserves_card_requires_replacement_and_keeps_history(api_client):
@@ -1235,7 +1797,8 @@ def test_branch_or_support_role_is_not_promoted_to_university_head(api_client, t
     assert position in rest
 
 
-def test_refresh_supports_biography_and_institution_context_without_autoaccept(api_client):
+@pytest.mark.parametrize("partial", [False, True])
+def test_refresh_supports_biography_and_institution_context_without_autoaccept(api_client, partial):
     from parser.cleaner import HTMLCleaner
     client, repository, calls = api_client
     options = []
@@ -1245,6 +1808,9 @@ def test_refresh_supports_biography_and_institution_context_without_autoaccept(a
         card.documents = card.documents[:1] + [HTMLCleaner().to_document(
             "<main><p>Университет Северный. В 2025 году студентов очной формы — 1200 человек.</p></main>",
             url="https://university.example/about", section="about")]
+        if partial:
+            card.documents = card.documents[1:]
+            card.errors.append("Не удалось загрузить главную страницу")
         return card
     class DossierProvider(DemoProvider):
         async def complete(self, system, payload, schema):
@@ -1265,7 +1831,10 @@ def test_refresh_supports_biography_and_institution_context_without_autoaccept(a
     job = client.get(f"/api/v1/ai/jobs/{response.json()['job_id']}").json()
     assert job["status"] == "completed", job
     run = client.get(f"/api/v1/ai/runs/{job['result']['run_id']}").json()
-    assert set(run["results"]) == {"0.2", "0.3"}
+    assert set(run["results"]) == ({"0.3"} if partial else {"0.2", "0.3"})
+    if partial:
+        assert run["status"] == "partial"
+        assert "Сбор завершён частично" in job["message"] and "Нет документов для извлечения сведений о руководстве" in job["message"]
     assert all(fact["verification_status"] == "pending" for fact in run["facts"])
     assert next(f for f in run["facts"] if f["field"] == "institution.students")["metric_context"]["period"] == "2025 году"
     assert options[0]["include_institution"] is True and options[0]["biography_url"] == payload["biography_url"]
@@ -1312,6 +1881,11 @@ def test_presentation_variant_is_persisted_and_downloaded_without_changing_facts
     draft, stale = repository.material(result["material_id"])
     assert draft.presentation_variant == variant and not stale
     assert job["identity"]["presentation_variant"] == result["presentation_variant"] == variant
+    word_path = repository.path.parent / "presentations" / f"{result['material_id']}.docx"
+    assert word_path.is_file()
+    with ZipFile(word_path) as archive:
+        assert archive.testzip() is None
+        assert "Иванов Иван Иванович" in " ".join(ET.fromstring(archive.read("word/document.xml")).itertext())
     deck = Presentation(io.BytesIO(client.get(result["download_url"]).content))
     if variant == "compact":
         assert len(deck.slides) == 4

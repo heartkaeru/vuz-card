@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Annotated, Literal
 from urllib.parse import urljoin, urlsplit
@@ -31,13 +32,16 @@ from app.services.llm.client import ConfigurationError, GigaChatProvider, GigaCh
 from app.auth.security import decode_access_token
 from app.services.llm.card_chat import HISTORY_LIMIT, answer_card
 from app.services.llm.card_intake import (
-    continue_intake, intake_options_answer, is_short_name, plan_collection, registry_intake_options,
-    short_creation_request,
+    CREATION_NOT_CONFIRMED, intake_options_answer, is_short_name, plan_collection, registry_intake_options,
 )
-from app.services.llm.collection_intent import named_update_query, refresh_scope, refresh_sources
+from app.services.llm.agent_context import action_result, conversation_context, remember_answer
+from app.services.llm.collection_intent import refresh_scope, refresh_sources
 from app.services.llm.general_chat import answer_general, registry_answer
 from app.services.llm.models import Institution, MeetingContext, StrictModel
-from app.services.llm.official_sources import official_leadership_document, official_reference_document, official_self_study_url
+from app.services.llm.official_sources import enrich_official_catalog, mark_official_institution_context, official_leadership_document, official_reference_document, official_self_study_url
+from app.services.llm.dossier_sources import collect_dossier_sources
+from app.services.llm.report_sources import official_report_document
+from parser.pdf_source import PDFSourceError
 from app.services.llm.partnership import (
     MATCH_CATALOG, REGIONAL_CASES, PartnershipMatch, event_is_upcoming, match_partnership, partnership_facts,
 )
@@ -47,6 +51,7 @@ from app.services.llm.workflow import LLMWorkflow
 from app.services.llm.workflow_models import ReviewBatch, WorkflowError
 from app.services.parser_service import resolve_site
 from app.services.llm.changes import compare_run, effective_facts
+from app.services.llm import docx_export
 from app.services.meeting_pptx import build_meeting_presentation
 from app.services.dossier_preview import build_dossier_preview
 from app.services.pptx_preview import preview_presentation
@@ -81,7 +86,9 @@ def get_pipeline():
         # фрагментов руководства (там крупные фрагменты и меньше фактов).
         return AssistantPipeline(GigaChatProvider(GigaChatSettings.from_env()), chunk_size=2000,
                                  overlap=200, max_chunks=32, max_fragment_size=4000,
-                                 fragment_chunk_size=4000)
+                                 fragment_chunk_size=4000,
+                                 structured_fast_path=os.getenv("VUZ_LLM_STRUCTURED_FAST_PATH", "true").strip().casefold()
+                                 in {"1", "true", "yes", "on"})
     except ConfigurationError:
         raise HTTPException(503, "gigachat_configuration_required") from None
 
@@ -125,7 +132,7 @@ def get_collector():
             )
             result = parser.parse(url=website, name=name, profile=profile,
                                   allowed_sections=allowed_sections)
-            if not leadership_url:
+            if not leadership_url and not parser.source_timed_out(urljoin(website, "/sveden/managers/")):
                 official = official_leadership_document(parser.client, website, result.documents,
                                                         max_chars=settings.max_document_chars)
                 if official:
@@ -151,8 +158,15 @@ def get_collector():
                         reference_documents.append(common)
                 if not pdf_sources:
                     auto_report_url = official_self_study_url(parser.client, website)
-            report_sources = pdf_sources or ([{"url": auto_report_url}] if auto_report_url else [])
-            pdf_documents, pdf_errors = parser.collect_pdf_documents(report_sources)
+            pdf_documents, pdf_errors = parser.collect_pdf_documents(pdf_sources)
+            if auto_report_url and not pdf_sources:
+                try:
+                    pdf_documents.append(official_report_document(
+                        parser.client, auto_report_url, website,
+                        max_chars=settings.max_document_chars, max_bytes=settings.max_response_bytes,
+                    ))
+                except PDFSourceError as exc:
+                    pdf_errors.append(str(exc))
             result.errors.extend(pdf_errors)
             reference_documents.extend(pdf_documents)
             if include_institution and not leadership_url:
@@ -189,7 +203,17 @@ def get_collector():
             if include_institution:
                 from parser.institution_context import mark_institution_context
                 for document in result.documents:
-                    mark_institution_context(document, name)
+                    if document.file_sha256:
+                        mark_official_institution_context(document, name)
+                    else:
+                        mark_institution_context(document, name)
+                enrich_official_catalog(result, website)
+                if not leadership_url and not institution_urls and not pdf_sources and not biography_url:
+                    supplements = collect_dossier_sources(
+                        parser.client, website, name, result, max_chars=settings.max_document_chars,
+                        cancel_event=cancel_event, skip_homepage=parser.source_timed_out(website),
+                    )
+                    result.documents.extend(supplements)
             return result
         finally:
             parser.close()
@@ -325,7 +349,7 @@ async def collect_job(repository, pipeline, collector, card, job_id, leadership_
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError
         started = perf_counter()
-        repository.update_job(job_id, status="running", progress=15, message="Сбор официальных страниц руководства")
+        repository.update_job(job_id, status="running", progress=15, message="Загрузка официальных источников")
         collector_options = dict(source_options or {})
         if cancel_event is not None:
             collector_options["cancel_event"] = cancel_event
@@ -357,7 +381,7 @@ async def collect_job(repository, pipeline, collector, card, job_id, leadership_
                 active["stage"] = "llm"
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError
-        repository.update_job(job_id, progress=55, message="GigaChat обрабатывает первый запрос")
+        repository.update_job(job_id, progress=55, message="Подготовка фрагментов и извлечение фактов")
 
         def update_extraction_progress(mode, processed, total, _chunk_id):
             progress = min(94, 55 + int(39 * processed / max(1, total)))
@@ -415,10 +439,12 @@ async def collect_job(repository, pipeline, collector, card, job_id, leadership_
                                   result={"run_id": research.run_id, "code": unique_errors[0].split(":", 1)[-1] if unique_errors else "no_valid_extraction"})
         else:
             message = "Сведения собраны. Проверьте изменения"
-            if research.reconfirmed_facts:
-                message += f". Подтверждено повторным сбором: {len(research.reconfirmed_facts)}"
-            if research.status == "partial":
-                message += ". Часть источников или сведений не обработана"
+            if research.status == "partial" or parsed.errors:
+                message = "Сбор завершён частично. Проверьте найденные сведения"
+                if parsed.errors:
+                    message += ". Часть официальных источников недоступна или не обработана"
+                if "0.2:no_source_documents" in unique_errors:
+                    message += ". Нет документов для извлечения сведений о руководстве и контактах"
                 LOGGER.warning(
                     "Сбор завершён частично: вуз=%s, задание=%s, найдено фактов=%s, ошибок=%s",
                     card["name"], job_id, len(research.facts), len(unique_errors),
@@ -428,6 +454,8 @@ async def collect_job(repository, pipeline, collector, card, job_id, leadership_
                     "Всё успешно: вуз=%s, задание=%s, найдено фактов=%s",
                     card["name"], job_id, len(research.facts),
                 )
+            if research.reconfirmed_facts:
+                message += f". Подтверждено повторным сбором: {len(research.reconfirmed_facts)}"
             repository.update_job(job_id, status="completed", progress=100,
                                   message=message, result={"run_id": research.run_id})
     except asyncio.CancelledError:
@@ -452,26 +480,62 @@ async def collect_job(repository, pipeline, collector, card, job_id, leadership_
 
 
 async def material_job(repository, pipeline, run_id, payload, job_id):
+    published = []
     try:
         repository.update_job(job_id, status="running", progress=30, message="Подготовка тезисов по принятым фактам")
         material_id, draft = await LLMWorkflow(repository, pipeline).generate(
             run_id, payload.expected_revision, fact_ids=payload.fact_ids, meeting=payload.meeting,
             presentation_variant=payload.presentation_variant)
-        repository.update_job(job_id, progress=80, message="Сборка карточки PowerPoint по шаблону")
-        path = repository.path.parent / "presentations" / f"{material_id}.pptx"
-        await asyncio.to_thread(build_meeting_presentation, draft, path, repository.material_facts(material_id),
-                                rector_photo_url=str(payload.rector_photo_url) if payload.rector_photo_url else None,
-                                partnership_matches=[item.model_dump(mode="json") for item in payload.partnership_matches])
-        # A review or refresh during file assembly invalidates this export too.
-        _, stale = repository.material(material_id)
-        if stale:
-            raise WorkflowError("facts_changed_during_generation")
+        folder = repository.path.parent / "presentations"
+        folder.mkdir(parents=True, exist_ok=True)
+        facts = repository.material_facts(material_id)
+        with TemporaryDirectory(prefix=f".{material_id}-", dir=folder) as staging:
+            pptx_path = Path(staging) / "meeting.pptx"
+            docx_path = Path(staging) / "meeting.docx"
+
+            def assemble():
+                from pptx import Presentation
+
+                repository.update_job(job_id, progress=80, message="Сборка PowerPoint")
+                build_meeting_presentation(draft, pptx_path, facts,
+                    rector_photo_url=str(payload.rector_photo_url) if payload.rector_photo_url else None,
+                    partnership_matches=[item.model_dump(mode="json") for item in payload.partnership_matches])
+                if not len(Presentation(str(pptx_path)).slides):
+                    raise ValueError("empty_presentation")
+                repository.update_job(job_id, progress=90, message="Сборка Word")
+                docx_export.build_word_document(draft, docx_path)
+                docx_export.validate_word_document(docx_path)
+
+            # A cancelled coroutine must not delete temporary paths while the
+            # worker is still writing. Wait for the worker and discard its output.
+            assembly = asyncio.create_task(asyncio.to_thread(assemble))
+            try:
+                await asyncio.shield(assembly)
+            except asyncio.CancelledError:
+                try:
+                    await assembly
+                except Exception:
+                    LOGGER.exception("Ошибка сборки прерванного задания: %s", job_id)
+                raise
+            # A review or refresh during either assembly invalidates the export.
+            _, stale = repository.material(material_id)
+            if stale:
+                raise WorkflowError("facts_changed_during_generation")
+            for path in (pptx_path, docx_path):
+                target = folder / f"{material_id}{path.suffix}"
+                path.replace(target)
+                published.append(target)
         repository.save_material_to_reports(material_id, "PPTX")
-        repository.update_job(job_id, status="completed", progress=100, message="Презентация сформирована",
+        message = "PowerPoint и Word сформированы"
+        if draft.run.provider == "accepted-facts":
+            message += " по шаблону из принятых фактов"
+        repository.update_job(job_id, status="completed", progress=100, message=message,
             result={"material_id": material_id, "download_url": f"/api/v1/ai/materials/{material_id}/download",
+                    "docx_download_url": f"/api/v1/ai/materials/{material_id}/download?format=docx",
                     "brief_url": f"/api/v1/ai/materials/{material_id}/brief",
-                    "presentation_variant": payload.presentation_variant})
-        LOGGER.info("Всё успешно: презентация сформирована, задание=%s", job_id)
+                    "presentation_variant": payload.presentation_variant, "draft_provider": draft.run.provider})
+        published.clear()
+        LOGGER.info("Всё успешно: PowerPoint и Word сформированы, задание=%s", job_id)
     except asyncio.CancelledError:
         LOGGER.warning("Формирование материалов отменено: задание=%s", job_id)
         repository.update_job(job_id, status="failed", message="Формирование прервано", result={"code": "generation_cancelled"})
@@ -483,8 +547,14 @@ async def material_job(repository, pipeline, run_id, payload, job_id):
         repository.update_job(job_id, status="failed", message=message, result={"code": str(exc)})
     except Exception:
         LOGGER.exception("Внутренняя ошибка формирования материалов: задание=%s", job_id)
-        repository.update_job(job_id, status="failed", message="Ошибка формирования презентации",
+        repository.update_job(job_id, status="failed", message="Ошибка формирования материалов",
                               result={"code": "material_generation_failed"})
+    finally:
+        for path in published:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.exception("Не удалось удалить незавершённый файл материала: задание=%s", job_id)
 
 
 @router.get("/cards")
@@ -508,12 +578,24 @@ async def delete_card(card_id: str, user_id=Depends(chat_user), repository=Depen
     """Purge a card and its workflow data; requires an authenticated user."""
     await checked_async(lambda: repository.delete_card(card_id, actor=user_id))
     return Response(status_code=204)
+
+
+# Together with CHAT_MODEL_TIMEOUT, leave time for the response to reach the
+# frontend before its 120-second proxy timeout expires.
+SITE_DISCOVERY_TIMEOUT = 55
+
+
 async def resolve_intake_website(name: str, website: str | None) -> str:
     if website:
         candidate = website
     else:
         try:
-            candidate = await asyncio.to_thread(resolve_site, name)
+            candidate = await asyncio.wait_for(
+                asyncio.to_thread(resolve_site, name), timeout=SITE_DISCOVERY_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            LOGGER.warning("Поиск официального сайта не завершился за %s с: %s", SITE_DISCOVERY_TIMEOUT, name)
+            raise HTTPException(502, "official_site_discovery_failed") from None
         except Exception:
             LOGGER.exception("Не удалось найти официальный сайт учреждения: %s", name)
             raise HTTPException(502, "official_site_discovery_failed") from None
@@ -573,9 +655,14 @@ def chat_history(card_id: str, user_id=Depends(chat_user), repository=Depends(ge
 
 async def intake_confirmation(repository, answer):
     args = answer.get("collection_request")
-    if args and not args.get("website") and (is_short_name(args["name"]) or answer.get("requires_confirmation")):
+    if args and not args.get("website"):
         name = args["name"]
-        choices = registry_intake_options(name, await checked_async(repository.cards))
+        choices = registry_intake_options(name, await checked_async(repository.cards), args["city"])
+        needs_confirmation = is_short_name(name) or answer.get("requires_confirmation") or len(choices) > 1
+        if not needs_confirmation:
+            if choices:
+                return {**answer, "collection_request": choices[0]}
+            return answer
         if not choices:
             try:
                 website = await resolve_intake_website(" ".join(filter(None, (name, args["city"]))), None)
@@ -589,11 +676,48 @@ async def intake_confirmation(repository, answer):
 
 
 async def start_chat_collection(args, payload, user_id, background, repository, pipeline, collector, *, confirmation=None):
-    website = await resolve_intake_website(args["name"], args.get("website"))
+    if args.get("_context_card_id"):
+        card = checked(lambda: repository.card(args["_context_card_id"]))
+        args = {"name": card["name"], "city": card["city"], "website": card["website"]}
+    query = " ".join(filter(None, (args["name"], args["city"])))
+    website = await resolve_intake_website(query, args.get("website"))
     key = f"confirmed:{confirmation}" if confirmation else payload.request_key
     return await enqueue_card_intake(args["name"], args["city"], website,
                                      f"chat:{user_id}:{key}",
                                      background, repository, pipeline, collector)
+
+
+def collection_chat_answer(collection):
+    card, job = collection["card"], collection["job"]
+    return {"text": "Карточка сохранена. " + job["message"] + ". Ход сбора и результат видны в карточке.",
+            "sources": [], "cards": [card], "job_id": job["job_id"],
+            "action_result": action_result("collect_card", job["status"], card_saved=True,
+                                            card_id=card["id"], job_id=job["job_id"])}
+
+
+async def resolve_registry_answer(repository, answer, question):
+    if "registry_selection" in answer:
+        card = checked(lambda: repository.card(answer["registry_selection"]))
+        return {"text": "Нужная карточка найдена. Выберите её, чтобы открыть.", "sources": [], "cards": [card],
+                "action_result": action_result("find_cards", "completed", card_id=card["id"])}
+    if "registry_query" in answer:
+        answer = registry_answer(await checked_async(repository.cards), answer["registry_query"])
+        if answer.get("pending_institution"):
+            answer["intake_goal"] = question
+    return answer
+
+
+# Bound the whole model exchange, including SDK retries and waiting for the
+# provider lock. Database writes and background jobs run outside this deadline.
+CHAT_MODEL_TIMEOUT = 45
+
+
+async def chat_model_response(exchange):
+    try:
+        return await asyncio.wait_for(exchange, timeout=CHAT_MODEL_TIMEOUT)
+    except asyncio.TimeoutError:
+        LOGGER.warning("Чат не дождался ответа GigaChat за %s с", CHAT_MODEL_TIMEOUT)
+        raise LLMError("gigachat_timeout") from None
 
 
 @router.get("/chat/general")
@@ -606,17 +730,14 @@ async def general_chat_message(payload: ChatRequest, background: BackgroundTasks
                                repository=Depends(get_repository), pipeline=Depends(get_pipeline),
                                collector=Depends(get_collector)):
     turns = repository.general_chat_history(user_id, HISTORY_LIMIT)
+    context = conversation_context(turns)
     try:
-        answer = (short_creation_request(payload.message) or await continue_intake(pipeline.provider, payload.message, turns)
-                  or await answer_general(pipeline.provider, turns, payload.message))
+        answer = await chat_model_response(answer_general(pipeline.provider, turns, payload.message, context=context))
     except LLMError as exc:
         raise HTTPException(502, str(exc)) from None
     except WorkflowError as exc:
         raise HTTPException(422, str(exc)) from None
-    if "registry_query" in answer:
-        answer = registry_answer(await checked_async(lambda: repository.cards()), answer["registry_query"])
-        if answer.get("pending_institution"):
-            answer["intake_goal"] = payload.message
+    answer = await resolve_registry_answer(repository, answer, payload.message)
     answer = await intake_confirmation(repository, answer)
     starts_collection = "collection_request" in answer
     if starts_collection:
@@ -625,15 +746,12 @@ async def general_chat_message(payload: ChatRequest, background: BackgroundTasks
             answer["collection_request"], payload, user_id, background, repository, pipeline, collector,
             confirmation=f"general:{turn_id}" if turn_id is not None else None,
         )
-        job = collection["job"]
         goal = answer.get("intake_goal")
-        answer = {
-            "text": job["message"] + ". Ход сбора и результат видны в карточке.",
-            "sources": [], "cards": [collection["card"]],
-        }
+        answer = collection_chat_answer(collection)
         if goal:
             answer["intake_goal"] = goal
             answer["text"] += " После сбора сверьте сведения, чтобы продолжить подготовку материалов."
+    answer = remember_answer(answer, context, clear_pending=starts_collection)
     return checked(lambda: repository.save_general_chat_turn(
         user_id, turns[-1]["id"] if turns else None, payload.message, answer, require_current=not starts_collection,
     ))
@@ -644,18 +762,17 @@ async def chat_intake(payload: ChatRequest, background: BackgroundTasks, user_id
                       repository=Depends(get_repository), pipeline=Depends(get_pipeline),
                       collector=Depends(get_collector)):
     try:
-        explicit = short_creation_request(payload.message)
-        args = explicit["collection_request"] if explicit else await plan_collection(pipeline.provider, payload.message)
+        args = await chat_model_response(plan_collection(pipeline.provider, payload.message))
     except LLMError as exc:
         raise HTTPException(502, str(exc)) from None
     except WorkflowError as exc:
         raise HTTPException(422, str(exc)) from None
     if args is None:
-        return {"message": "Укажите название учреждения и попросите создать карточку. Официальный сайт можно не указывать."}
+        return {"message": CREATION_NOT_CONFIRMED}
     answer = await intake_confirmation(repository, {"collection_request": args})
     if "collection_request" not in answer:
         return {"message": answer["text"] + "\nДля подтверждения откройте чат агента."}
-    return {"collection": await start_chat_collection(args, payload, user_id, background, repository, pipeline, collector)}
+    return {"collection": await start_chat_collection(answer["collection_request"], payload, user_id, background, repository, pipeline, collector)}
 
 
 @router.post("/cards/{card_id}/chat")
@@ -664,39 +781,41 @@ async def chat_message(card_id: str, payload: ChatRequest, background: Backgroun
                        collector=Depends(get_collector)):
     card, run, turns = checked(lambda: repository.chat_snapshot(card_id, user_id, HISTORY_LIMIT))
     run_id, revision = (run.run_id, run.revision) if run else (None, None)
-    context = [turn for turn in turns if (turn["run_id"], turn["revision"]) == (run_id, revision)]
-    registry = await checked_async(repository.cards) if named_update_query(payload.message) else None
-    direction = refresh_scope(payload.message, card, registry) if registry is not None else None
+    fact_history = [turn for turn in turns if (turn["run_id"], turn["revision"]) == (run_id, revision)]
+    context = conversation_context(turns, card, effective_facts(run) if run else [])
+    registry = None
     try:
-        answer = (short_creation_request(payload.message) or await continue_intake(pipeline.provider, payload.message, turns)
-                  or direction or await answer_card(pipeline.provider, card, run, context, payload.message))
+        answer = await chat_model_response(
+            answer_card(pipeline.provider, card, run, fact_history, payload.message, context=context)
+        )
     except LLMError as exc:
         raise HTTPException(502, str(exc)) from None
     except WorkflowError as exc:
         raise HTTPException(422, str(exc)) from None
-    if "registry_query" in answer:
-        answer = registry_answer(await checked_async(repository.cards), answer["registry_query"])
-        if answer.get("pending_institution"):
-            answer["intake_goal"] = payload.message
+    answer = await resolve_registry_answer(repository, answer, payload.message)
     answer = await intake_confirmation(repository, answer)
     last_id = turns[-1]["id"] if turns else None
     if "collection_request" in answer:
         turn_id = answer.get("confirmed_turn_id")
-        if turn_id is not None:
-            acknowledgement = {"text": "Запускаю сбор по подтверждённому учреждению.", "sources": [],
-                               "intake_goal": answer.get("intake_goal")}
-            checked(lambda: repository.save_chat_turn(
-                card_id, user_id, run_id, revision, last_id, payload.message, acknowledgement,
-            ))
-        return {"collection": await start_chat_collection(
+        collection = await start_chat_collection(
             answer["collection_request"], payload, user_id, background, repository, pipeline, collector,
             confirmation=f"{card_id}:{turn_id}" if turn_id is not None else None,
-        )}
+        )
+        if turn_id is not None:
+            acknowledgement = remember_answer(collection_chat_answer(collection), context, clear_pending=True)
+            try:
+                repository.save_chat_turn(card_id, user_id, run_id, revision, last_id, payload.message, acknowledgement)
+            except WorkflowError as exc:
+                if str(exc) not in {"chat_history_changed", "chat_card_changed"}:
+                    raise
+                LOGGER.warning("Результат сбора сохранён, но контекст чата уже изменился: %s", collection["job"]["job_id"])
+        return {"collection": collection}
     if "refresh_request" in answer:
         if registry is None:
             registry = await checked_async(repository.cards)
-        scope = refresh_scope(payload.message, card, registry)
+        scope = refresh_scope(payload.message, card, registry, target=answer.get("refresh_target"), context=context)
         if scope:
+            scope = remember_answer(scope, context)
             return checked(lambda: repository.save_chat_turn(
                 card_id, user_id, run_id, revision, last_id, payload.message, scope,
             ))
@@ -727,6 +846,7 @@ async def chat_message(card_id: str, payload: ChatRequest, background: Backgroun
                 schedule_collection(background, repository, pipeline, collector, card, job["job_id"],
                                     source_options=source_options)
             return turn
+    answer = remember_answer(answer, context)
     return checked(lambda: repository.save_chat_turn(
         card_id, user_id, run_id, revision, last_id, payload.message, answer,
     ))
@@ -903,18 +1023,32 @@ def materials(run_id: str, payload: MaterialRequest, background: BackgroundTasks
     return job
 
 
-@router.get("/materials/{material_id}/download")
-def download(material_id: str, format: Literal["pptx", "docx"] = "pptx",
-             repository=Depends(get_repository)):
+def available_material_file(repository, material_id, format):
     draft, _ = checked(lambda: repository.material(material_id))
     directory = repository.path.parent / "presentations"
     path = directory / f"{material_id}.{format}"
-    if format == "docx" and not path.is_file():
-        from app.services.llm.docx_export import build_word_document
-        directory.mkdir(parents=True, exist_ok=True)
-        build_word_document(draft, path)
+    # Older completed exports have only a PPTX. Keep them downloadable without
+    # exposing a new draft whose job failed before any files were published.
+    if format == "docx" and not path.is_file() and path.with_suffix(".pptx").is_file():
+        try:
+            with TemporaryDirectory(prefix=f".{material_id}-", dir=directory) as staging:
+                candidate = Path(staging) / "meeting.docx"
+                docx_export.build_word_document(draft, candidate)
+                docx_export.validate_word_document(candidate)
+                if not path.is_file():
+                    candidate.replace(path)
+        except Exception:
+            LOGGER.exception("Ошибка восстановления Word для сохранённого материала: %s", material_id)
+            raise HTTPException(500, "material_generation_failed") from None
     if not path.is_file():
         raise HTTPException(404, "material_file_not_found")
+    return draft, path
+
+
+@router.get("/materials/{material_id}/download")
+def download(material_id: str, format: Literal["pptx", "docx"] = "pptx",
+             repository=Depends(get_repository)):
+    draft, path = available_material_file(repository, material_id, format)
     repository.save_material_to_reports(material_id, format.upper())
     media_types = {
         "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -933,15 +1067,7 @@ def material_list(repository=Depends(get_repository)):
 @router.put("/materials/{material_id}/report")
 def save_material_to_reports(material_id: str, format: Literal["pptx", "docx"] = "pptx",
                              repository=Depends(get_repository)):
-    draft, _ = checked(lambda: repository.material(material_id))
-    directory = repository.path.parent / "presentations"
-    path = directory / f"{material_id}.{format}"
-    if format == "docx" and not path.is_file():
-        from app.services.llm.docx_export import build_word_document
-        directory.mkdir(parents=True, exist_ok=True)
-        build_word_document(draft, path)
-    if not path.is_file():
-        raise HTTPException(404, "material_file_not_found")
+    available_material_file(repository, material_id, format)
     return checked(lambda: repository.save_material_to_reports(material_id, format.upper()))
 
 

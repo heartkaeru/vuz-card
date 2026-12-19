@@ -1,94 +1,75 @@
-"""Workflow questions and registry lookup without an active institution."""
+"""Semantic tool selection for the general chat, without phrase-driven actions."""
 
-from pydantic import Field, ValidationError
-
-from .card_chat import CONTEXT_LIMIT
-from .card_intake import COLLECT_PROMPT, COLLECT_TOOL, collection_arguments
-from .card_lookup import lookup_query, search_cards
-from .client import LLMError
-from .collection_intent import collection_blocker, collection_help, named_update_query
-from .models import StrictModel
-
-
-class FindCards(StrictModel):
-    query: str = Field(default="", max_length=300, description="Название или город. Пустая строка для списка карточек.")
+from .agent_context import action_result, conversation_context
+from .agent_router import (
+    CLARIFY_TOOL, CONTEXT_LIMIT, GUIDE_TOOL, REGISTRY_TOOL, RESOLVE_TOOL, ClarifyRequest,
+    FindCards, GuideWorkflow, ResolveIntake, clarification, context_prompt, select_action,
+)
+from .card_chat import WORKFLOW_GUIDE
+from .card_intake import COLLECT_PROMPT, COLLECT_TOOL, CollectCard, resolve_pending, supplied_website
+from .card_lookup import search_cards
 
 
-REGISTRY_TOOL = {
-    "name": "find_cards",
-    "description": "Находит сохранённые карточки в реестре ВУЗ-CRM по названию или городу.",
-    "parameters": FindCards.model_json_schema(),
-}
-GENERAL_PROMPT = """Ты помощник ВУЗ-CRM. Это общий чат без выбранного вуза.
-На вопросы о возможностях и о том, как работать с CRM, отвечай понятным следующим шагом.
-Вопрос о порядке работы не является командой на создание карточки или сбор.
-Карточку можно создать по названию; официальный URL необязателен, сервер умеет искать сайт сам.
-Сбор идёт в фоне, результат и ход видны в карточке.
-Назови «Проверить факты» для сверки с источниками и «Принять выбранные» для подтверждения.
-Для презентации по принятым сведениям предложи кнопку «Презентация» в чате открытой карточки.
-Если просьба о справке или презентации называет вуз и карточка ещё не выбрана, вызови find_cards
-с названием вуза. Если сотрудник назвал город, сохрани его в запросе после названия.
-Для подбора партнёрств предложи открыть чат нужного вуза и сообщить цель встречи.
-При просьбе собрать или обновить сведения без названия учреждения попроси уточнить, о каком вузе речь.
-Для обновления уже существующей карточки воспользуйся find_cards, если известно её название.
-Предложи открыть её и запустить сбор в чате по карточке.
-Для вопроса о составе реестра воспользуйся find_cards. Для вопроса о руководителях,
-контактах или других сведениях учреждения предложи открыть чат по карточке. Если пользователь
-назвал вуз и хочет открыть его карточку, воспользуйся find_cards.
-Правки в общем чате недоступны. Для правки предложи открыть чат нужного вуза.
-Не утверждай, что действие выполнено. На посторонний вопрос кратко объясни, в чём можешь помочь.
-Не считай историю источником сведений о вузах. Отвечай по-русски, без Markdown."""
+GENERAL_PROMPT = """Ты помощник ВУЗ-CRM в общем чате без открытой карточки.
+Найди карточку через find_cards, если сотрудник хочет найти, открыть или прочитать учреждение.
+Для просьбы создать карточку или собрать сведения вызови collect_card. Сбор выполняется в фоне.
+Можно сослаться на учреждение, найденное в предыдущих репликах: используй его name и context_ref.
+Для объяснения порядка работы используй guide_workflow. Для фактов об учреждении сначала найди карточку.
+Для обновления известной карточки можно повторно собрать сведения через collect_card с её context_ref.
+Если название или выбор учреждения неоднозначны, уточни. Если ожидается выбор или подтверждение,
+используй resolve_intake только для явного согласия, выбора или отказа; вопрос о варианте не подтверждает его.
+Произвольные правки и подбор без открытого учреждения недоступны: объясни следующий шаг.
+Для подготовки материалов найди учреждение и объясни сверку фактов и кнопку «Презентация».
+Не считай историю источником фактов. Ответь вызовом инструмента."""
 
 
-async def answer_general(provider, history, question):
-    lookup = lookup_query(question)
-    if lookup:
-        return {"registry_query": lookup}
-    help_text = collection_help(question)
-    if help_text:
-        return {"text": help_text, "sources": []}
-    update = named_update_query(question)
-    if update is not None:
-        return {"registry_query": update} if update else {
-            "text": "Укажите название вуза или откройте его карточку, чтобы запустить обновление.", "sources": [],
-        }
-    messages = [{"role": "system", "content": f"{GENERAL_PROMPT}\n{COLLECT_PROMPT}"}]
+async def answer_general(provider, history, question, *, context=None):
+    context = context or conversation_context(history)
+    messages = [{"role": "system", "content": f"{GENERAL_PROMPT}\n{COLLECT_PROMPT}\n{context_prompt(context)}"}]
     for turn in history[-CONTEXT_LIMIT:]:
-        answer = turn["answer"]
-        cards = [f"{card['name']} ({card['city']})" if card["city"] else card["name"]
-                 for card in answer.get("cards", [])]
-        messages.extend([
-            {"role": "user", "content": turn["question"]},
-            {"role": "assistant", "content": "\n".join([answer["text"], *cards])},
-        ])
+        messages.extend([{"role": "user", "content": turn["question"]},
+                         {"role": "assistant", "content": turn["answer"]["text"]}])
     messages.append({"role": "user", "content": question})
-    choice = await provider.chat(messages, functions=[REGISTRY_TOOL, COLLECT_TOOL], function_call="auto")
-    call = choice.message.function_call
-    if choice.finish_reason == "function_call" and call:
-        if call.name == COLLECT_TOOL["name"]:
-            blocked = collection_blocker(question)
-            if blocked:
-                return {"text": blocked, "sources": []}
-            return {"collection_request": collection_arguments(choice, question)}
-        if call.name == REGISTRY_TOOL["name"]:
-            try:
-                return {"registry_query": FindCards.model_validate(call.arguments).query}
-            except ValidationError:
-                raise LLMError("invalid_chat_tool_call") from None
-    if choice.finish_reason == "stop" and not call and choice.message.content.strip():
-        return {"text": choice.message.content.strip()[:3000], "sources": []}
-    raise LLMError("invalid_chat_tool_call")
+    tools = [REGISTRY_TOOL, COLLECT_TOOL, GUIDE_TOOL, CLARIFY_TOOL]
+    validators = {
+        "find_cards": FindCards.model_validate,
+        "collect_card": lambda data: supplied_website(CollectCard.model_validate(data), question, context),
+        "guide_workflow": GuideWorkflow.model_validate,
+        "clarify_request": ClarifyRequest.model_validate,
+    }
+    if context.pending:
+        tools.append(RESOLVE_TOOL)
+        validators["resolve_intake"] = ResolveIntake.model_validate
+    selected = await select_action(provider, messages, tools, validators, context=context)
+    if selected is None:
+        return clarification()
+    args = selected.arguments
+    if selected.name == "find_cards":
+        context.pending = None
+        return {"registry_query": args.query}
+    if selected.name == "collect_card":
+        context.pending = None
+        return {"collection_request": args}
+    if selected.name == "resolve_intake":
+        return resolve_pending(args, context, question)
+    if selected.name == "guide_workflow":
+        text = WORKFLOW_GUIDE[args.topic]
+        if args.topic == "capabilities":
+            text = "Могу найти карточку учреждения, создать новую и запустить сбор сведений. В карточке доступны сверка фактов, подбор и подготовка материалов."
+        return {"text": text, "sources": [], "action_result": action_result("guide_workflow", "answered")}
+    return clarification(args.reason)
 
 
 def registry_answer(cards, query):
     matches = search_cards(cards, query)
+    receipt = action_result("find_cards", "completed")
     if not matches:
         if query:
             return {"text": "Подходящей карточки в реестре нет. Могу подобрать официальный сайт и создать карточку.",
-                    "sources": [], "cards": [], "pending_institution": query[:300]}
+                    "sources": [], "cards": [], "pending_institution": query[:300], "action_result": receipt}
         text = "В реестре пока нет карточек."
     elif len(matches) > 10:
         text = f"Найдено карточек: {len(matches)}. Показаны первые 10. Уточните название или город."
     else:
         text = "Выберите карточку, чтобы открыть диалог по вузу."
-    return {"text": text, "sources": [], "cards": matches[:10]}
+    return {"text": text, "sources": [], "cards": matches[:10], "action_result": receipt}

@@ -10,6 +10,9 @@ type Turn = {
     text: string; sources: { fact_id: string; value: string; quote: string; url: string | null }[];
     cards?: ApiCard[];
     job_id?: string;
+    action_result?: {
+      kind: string; status: string; card_saved?: boolean; card_id?: string; job_id?: string;
+    };
     edit?: { field: string; owner: string; before: string; after: string; status: "pending" | "applied" };
   };
 };
@@ -141,8 +144,8 @@ export function AgentChat({ open, universityName, cardId, mode, onModeChange, on
   }, [turns, typing, actionNotices, path]);
 
   const visibleNotices = actionNotices.filter((notice) => notice.path === path);
-  const latestRefresh = inCard && lastHistoryPath.current === path
-    ? [...turns].reverse().find((turn) => turn.answer.job_id) : undefined;
+  const latestCollection = lastHistoryPath.current === path
+    ? [...turns].reverse().find((turn) => collectionJobId(turn)) : undefined;
 
   function addActionNotice(notice: Omit<ActionNotice, "id">) {
     setActionNotices((current) => [...current.slice(-19), { ...notice, id: ++noticeId.current }]);
@@ -165,16 +168,19 @@ export function AgentChat({ open, universityName, cardId, mode, onModeChange, on
       );
       if ("collection" in result) {
         const { card, job } = result.collection;
-        const tone = job.status === "failed" ? "error" : "success";
+        const tone = job.status === "failed" ? "error"
+          : job.status === "cancelled" || job.status === "cancelling" ? "warning" : "success";
         const message = job.status === "failed"
-          ? `❗ Не удалось собрать сведения о ${card.name}: ${job.message}`
+          ? `Карточка ${card.name} сохранена. Сбор завершился ошибкой: ${job.message}`
           : job.status === "completed"
-            ? `✅ Карточка ${card.name} успешно сформирована.`
-            : `✅ Карточка ${card.name} создана. Сбор сведений запущен.`;
+            ? `Карточка ${card.name} сохранена. Сбор завершён; найденные сведения требуют сверки.`
+            : `Карточка ${card.name} сохранена. ${job.message}`;
         addActionNotice({ path: `/cards/${encodeURIComponent(card.id)}/chat`, tone, message });
         onCollection(card, job);
       } else {
-        if (inCard && cardId && result.answer.job_id) onCollectionQueued(cardId, result.answer.job_id);
+        const jobId = collectionJobId(result);
+        const targetId = result.answer.action_result?.card_id ?? (inCard ? cardId : undefined);
+        if (targetId && jobId) onCollectionQueued(targetId, jobId);
         setTurns((current) => current.some((saved) => saved.id === result.id) ? current : [...current, result].slice(-20));
       }
       requestKey.current = null;
@@ -216,12 +222,11 @@ export function AgentChat({ open, universityName, cardId, mode, onModeChange, on
     finally { setTyping(false); setTypingLabel("ИИ готовит ответ…"); }
   }
 
-  function getCollectionStatus(turn: Turn) {
-    const collectionStartedText = "Ход сбора и результат видны в карточке.";
-    const card = turn.answer.cards?.[0];
-    return card && turn.answer.text.includes(collectionStartedText)
-      ? `✅ Карточка ${card.name} создана. Сбор сведений запущен.`
-      : null;
+  function collectionJobId(turn: Turn) {
+    const result = turn.answer.action_result;
+    if (!result || !["collect_card", "refresh_card"].includes(result.kind)) return undefined;
+    if (result.kind === "collect_card" && !result.card_saved) return undefined;
+    return result.job_id;
   }
 
   function getEditStatus(field: string) {
@@ -276,15 +281,13 @@ export function AgentChat({ open, universityName, cardId, mode, onModeChange, on
           ) : (
             <div className="agent-chat__messages">
               {turns.map((turn) => {
-                const collectionStatus = getCollectionStatus(turn);
+                const jobId = collectionJobId(turn);
                 return <div className="agent-chat__turn" key={turn.id}>
                   <div className="chat-message chat-message--user"><p>{turn.question}</p></div>
                   <div className="chat-message chat-message--assistant">
-                    {open && latestRefresh?.answer.job_id && turn.id === latestRefresh.id
-                      ? <CollectionProgress key={latestRefresh.answer.job_id} jobId={latestRefresh.answer.job_id}
+                    {open && jobId && turn.id === latestCollection?.id
+                      ? <CollectionProgress key={jobId} jobId={jobId}
                           initialText={turn.answer.text} />
-                      : collectionStatus
-                      ? <p className="chat-message__action-status chat-message__action-status--success" role="status">{collectionStatus}</p>
                       : <p>{turn.answer.text}</p>}
                     {turn.answer.cards && turn.answer.cards.length > 0 && <ul className="chat-message__cards">
                       {turn.answer.cards.map((card) => <li key={card.id}>

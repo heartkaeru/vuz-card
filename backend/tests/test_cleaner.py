@@ -102,5 +102,23 @@ class CleanerTests(unittest.TestCase):
         self.assertEqual(clean_phone("тел. 8 (812) 328-20-00"), "+7 (812) 328-20-00")
 
 
+def test_nested_disclosure_tables_keep_leadership_rows_and_other_blocks():
+    html = """<main><ul><li><h2>Руководство</h2><table><tr><td>
+      <table><tr itemprop="rucovodstvo"><td itemprop="fio">Иванов Иван Иванович</td>
+      <td itemprop="post">Ректор</td><td itemprop="email">rector@example.org</td></tr>
+      <tr itemprop="rucovodstvoZam"><td itemprop="fio">Петров Петр Петрович</td>
+      <td itemprop="post">Проректор</td><td itemprop="email">deputy@example.org</td></tr></table>
+      <p>Дополнительная информация о руководстве.</p>
+      </td></tr></table></li></ul></main>"""
+    document = HTMLCleaner().to_document(html, url="https://university.example/sveden/managers/", section="leadership")
+    fragments = [f for f in document.fragments if f.leadership_position]
+    assert {f.leadership_position.position for f in fragments} == {"Ректор", "Проректор"}
+    for fragment in fragments:
+        quote = document.text[fragment.start:fragment.end]
+        assert fragment.leadership_position.person_name in quote
+        assert not all(name in quote for name in ("Иванов", "Петров"))
+    assert "Дополнительная информация о руководстве." in document.text
+
+
 if __name__ == "__main__":
     unittest.main()

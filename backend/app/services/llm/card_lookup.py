@@ -30,11 +30,31 @@ def card_names(card):
     return names - {""}
 
 
+def matches_abbreviation(query, card):
+    """An abbreviation may use a few initial letters of each name component."""
+    if not query.isalpha() or not 3 <= len(query) <= 12:
+        return False
+    for name in [card["name"], *re.findall(r'[«"]([^»"]+)[»"]', card["name"])]:
+        parts = []
+        for word in words(name):
+            if word in {"им", "имени"}:
+                break
+            if word not in {"и", "по", "в", "на", "при"}:
+                parts.append(word)
+        if not 2 <= len(parts) <= len(query):
+            continue
+        pattern = "".join("(?:" + "|".join(re.escape(word[:n]) for n in range(1, min(3, len(word)) + 1)) + ")"
+                          for word in parts)
+        if re.fullmatch(pattern, query):
+            return True
+    return False
+
+
 def search_cards(cards, query):
     query = " ".join(words(query))
     if not query:
         return list(cards)
-    return [card for card in cards if query in card_names(card)
+    return [card for card in cards if query in card_names(card) or matches_abbreviation(query, card)
             or query in " ".join(words(f"{card['name']} {card['city']}"))]
 
 

@@ -8,7 +8,7 @@ from .leadership_render import leadership_statement
 from .models import DraftResult, GenerationRequest, GroundedStatement, RunInfo
 
 
-def render_accepted_facts_draft(request: GenerationRequest) -> DraftResult:
+def render_accepted_facts_draft(request: GenerationRequest, *, reason="unsupported_number") -> DraftResult:
     """Build a template draft from facts already validated by the drafting pipeline."""
     sections = {}
     for fact in request.facts:
@@ -35,14 +35,17 @@ def render_accepted_facts_draft(request: GenerationRequest) -> DraftResult:
         brief.append({"title": "Справка к встрече", "statements": [{
             "text": "Полные сведения приведены в тезисах и источниках.", "fact_ids": [request.facts[0].fact_id],
         }]})
+    reason_text = {
+        "unsupported_number": "В ответе модели обнаружено неподтверждённое число.",
+        "invalid_draft_json": "Ответ GigaChat не соответствовал схеме материалов.",
+    }.get(reason, "Ответ GigaChat не получен или не прошёл проверку черновика.")
     return DraftResult(
         schema_version=request.schema_version, institution=request.institution, meeting=request.meeting,
         run=RunInfo(provider="accepted-facts", model="template", prompt_version="accepted-facts-v1",
                     created_at=datetime.now(timezone.utc)),
         brief_sections=brief, slides=slides, questions=[],
         sources={fact.fact_id: fact.evidence for fact in request.facts},
-        warnings=["Черновик собран по шаблону из принятых фактов после проверки чисел в ответе модели. "
-                  "Перед встречей проверьте материал."],
+        warnings=[f"{reason_text} Черновик собран по шаблону из принятых фактов. Перед встречей проверьте материал."],
     )
 
 

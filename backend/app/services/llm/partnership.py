@@ -1,6 +1,7 @@
 """Propose meeting opportunities from the reviewed card and a fixed catalog."""
 
 import json
+import logging
 import re
 from collections.abc import Iterable
 from datetime import date, datetime, timezone
@@ -18,6 +19,7 @@ from .workflow_models import ResearchRun
 
 CatalogKind = Literal["sber_product", "external_course"]
 MAX_MATCHES = 3
+LOGGER = logging.getLogger(__name__)
 
 
 class MatchArgument(StrictModel):
@@ -296,19 +298,25 @@ async def match_partnership(
     }
     schema = MatchOutput.model_json_schema()
     schema["$defs"]["MatchProposal"]["properties"]["catalog_id"]["enum"] = list(catalog)
+    aliases = {f"fact_{index}": fact.fact_id for index, fact in enumerate(facts, 1)}
+    short_ids = {fact_id: alias for alias, fact_id in aliases.items()}
+    schema["$defs"]["MatchProposal"]["properties"]["basis_fact_ids"]["items"] = {"type": "string", "enum": list(aliases)}
+    meeting_payload = meeting.model_dump(mode="json")
+    if not meeting.goal.strip() or meeting.goal == MeetingContext().goal:
+        meeting_payload["goal"] = "Общий подбор подходящих направлений сотрудничества по принятым сведениям об учреждении."
     payload = {
-        "meeting": meeting.model_dump(mode="json"),
+        "meeting": meeting_payload,
         "catalog": [
             {**entry.model_dump(mode="json", exclude={"available_for_matching", "requires_operational_context"}),
              "regional_cases": [
                  {"id": case_id, **case.model_dump(mode="json")}
                  for case_id, (product_id, case) in REGIONAL_CASES.items() if product_id == key
              ],
-             **({"required_basis_fact_ids": sorted(required_basis[key])} if key in required_basis else {})}
+            **({"required_basis_fact_ids": sorted(short_ids[fid] for fid in required_basis[key])} if key in required_basis else {})}
             for key, entry in catalog.items()
         ],
         "facts": [{
-            "fact_id": fact.fact_id,
+            "fact_id": short_ids[fact.fact_id],
             "field": fact.field.value,
             "subject": getattr(fact.subject, "entity_name", None),
             "value": fact.value,
@@ -319,25 +327,32 @@ async def match_partnership(
     }
     raw = await provider.complete(PROMPT, payload, schema)
     try:
-        return _validate_matches(raw, catalog, facts, required_basis, operational_basis)
+        return _validate_matches(raw, catalog, facts, required_basis, operational_basis, aliases)
     except LLMError as exc:
         if str(exc) != "invalid_partnership_response":
             raise
     retry_prompt = PROMPT + (
-        "\nПредыдущий ответ не прошёл проверку. Сверь catalog_id, basis_fact_ids и regional_case_id "
-        "с входными данными. Пропусти предложение, если ему не хватает подтверждённых оснований."
+        "\nПредыдущий ответ не прошёл проверку. Для каждого содержательно подходящего предложения "
+        "сначала выбери один или несколько ID конкретных фактов из facts, которые подтверждают rationale. "
+        "Сверь catalog_id, basis_fact_ids и regional_case_id с входными данными. "
+        "Заполни basis_fact_ids для обоснованных предложений; пропусти только те, которым не хватает оснований."
     )
-    raw = await provider.complete(retry_prompt, payload, schema)
-    return _validate_matches(raw, catalog, facts, required_basis, operational_basis)
+    raw = await provider.complete(retry_prompt, {**payload, "previous_response": raw[:8000]}, schema)
+    return _validate_matches(raw, catalog, facts, required_basis, operational_basis, aliases)
 
 
-def _validate_matches(raw, catalog, facts, required_basis, operational_basis) -> list[PartnershipMatch]:
+def _validate_matches(raw, catalog, facts, required_basis, operational_basis, aliases=None) -> list[PartnershipMatch]:
     try:
         output = json.loads(raw)
     except json.JSONDecodeError:
+        LOGGER.warning("Подбор: ответ не является JSON")
         raise LLMError("invalid_partnership_response") from None
+    # Models may return the array directly, including a legitimate empty result.
+    if isinstance(output, list):
+        output = {"matches": output}
     if (not isinstance(output, dict) or output.keys() != {"matches"}
             or not isinstance(output["matches"], list) or len(output["matches"]) > MAX_MATCHES):
+        LOGGER.warning("Подбор: неверная структура списка предложений")
         raise LLMError("invalid_partnership_response")
 
     fact_ids = {fact.fact_id for fact in facts}
@@ -348,9 +363,12 @@ def _validate_matches(raw, catalog, facts, required_basis, operational_basis) ->
     for item in output["matches"]:
         try:
             proposal = MatchProposal.model_validate(item)
-        except ValidationError:
+        except ValidationError as exc:
+            LOGGER.warning("Подбор: отклонён формат предложения: %s",
+                           [(list(e["loc"]), e["type"]) for e in exc.errors(include_input=False, include_context=False)[:5]])
             invalid = True
             continue
+        proposal.basis_fact_ids = [(aliases or {}).get(fid, fid) for fid in proposal.basis_fact_ids]
         catalog_id = proposal.catalog_id
         basis = set(proposal.basis_fact_ids)
         if catalog_id not in catalog or not basis <= fact_ids:

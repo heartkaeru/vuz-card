@@ -61,3 +61,17 @@ def person_name_in_quote(name: str, quote: str) -> bool:
             if common:
                 return True
     return False
+
+
+def biography_name_in_quote(name: str, quote: str) -> bool:
+    """A named biography can use the natural first-name patronymic surname order."""
+    if person_name_in_quote(name, quote):
+        return True
+    parts = name.split()
+    if len(parts) != 3:
+        return False
+    # Restrict the alternative to three complete, adjacent name tokens. The
+    # usual strict spelling/owner validation for contacts is unchanged.
+    alternative = " ".join((parts[1], parts[2], parts[0]))
+    pattern = r"(?<!\w)" + r"\s+".join(re.escape(folded(part)) for part in alternative.split()) + r"(?!\w)"
+    return bool(re.search(pattern, folded(quote)))

@@ -12,7 +12,7 @@ import pytest
 from app.services.llm.client import FixtureProvider
 from app.services.llm.models import Institution
 from app.services.llm.pipeline import AssistantPipeline, DraftValidationError
-from app.services.llm.workflow import LLMWorkflow
+from app.services.llm.workflow import LLMWorkflow, bind_context_headings, skip_shared_navigation
 from app.services.llm.workflow_models import ReviewBatch, WorkflowError
 from database.llm_store import LLMRepository, stamp
 from database.schema import connect, initialize
@@ -141,6 +141,38 @@ def test_invalid_contact_markup_does_not_block_valid_leadership_sources(setup):
     assert all(e.url != equipment.url for f in result.facts for e in f.evidence)
 
 
+def test_event_heading_binds_date_without_merging_a_neighbouring_article():
+    from parser.llm_adapter import to_llm_document
+    from parser.models import Event
+
+    url = "https://university.example/events/first"
+    document = HTMLCleaner().to_document(
+        "<main><h1>День науки</h1><p>18 декабря 2026 г.</p>"
+        "<h2>Конференция</h2><p>19 декабря 2026 г.</p></main>",
+        url=url, section="events", title="Мероприятия")
+    payload = to_llm_document(document, include_contact_hints=False)
+    event = Event(title="День науки", url=url, source_url="https://university.example/events/")
+    bind_context_headings(payload, document, [event])
+    first, date, other, other_date = payload["fragments"]
+    assert date["entity_anchor_id"] == first["fragment_id"]
+    assert date["entity_scope_id"] == first["entity_scope_id"]
+    assert not other.get("entity_scope_id") and not other_date.get("entity_scope_id")
+
+
+def test_shared_cookie_footer_is_removed_without_rewriting_source():
+    footer = "Наш сайт использует файлы cookie. " * 40
+    documents = []
+    for index in range(2):
+        body = f"Уникальное описание проекта {index}."
+        documents.append({"url": f"https://university.example/news/{index}", "text": body + "\n" + footer,
+                          "fragments": [{"fragment_id": "body", "start": 0, "end": len(body)},
+                                        {"fragment_id": "footer", "start": len(body) + 1,
+                                         "end": len(body) + 1 + len(footer)}]})
+    skip_shared_navigation(documents)
+    assert all([fragment["fragment_id"] for fragment in document["fragments"]] == ["body"] for document in documents)
+    assert all(document["text"].endswith(footer) for document in documents)
+
+
 def test_structured_rectorate_row_keeps_acting_head_without_model_candidate(setup):
     _, workflow, run, card = setup
     rector = "Ректорат | Иванова Анна Сергеевна | и.о. ректора"
@@ -160,6 +192,25 @@ def test_structured_rectorate_row_keeps_acting_head_without_model_candidate(setu
         ("person.name", "Иванова Анна Сергеевна"), ("person.name", "Сидорова Елена Викторовна"),
     ]
     assert all(f.verification_status == "pending" and f.evidence[0].quote in {rector, deputy} for f in result.facts)
+
+
+def test_closed_parser_profiles_reach_review_without_model_calls(setup):
+    _, workflow, run, card = setup
+    document = HTMLCleaner().to_document(
+        '<main><div itemprop="rucovodstvo"><span itemprop="fio">Иванова Анна Сергеевна</span> '
+        '<span itemprop="post">Ректор</span> <span itemprop="email">rector@example.org</span>'
+        '</div></main>', url="https://university.example/sveden/managers/", section="leadership",
+    )
+    assert any(fragment.leadership_position for fragment in document.fragments)
+    card.documents = [document]
+    workflow.pipeline = AssistantPipeline(FixtureProvider([]), structured_fast_path=True)
+    current, _ = workflow.create(run.institution, card, "structured-without-model", modes=("0.2",))
+
+    result = asyncio.run(workflow.extract(current.run_id, meeting_profile=True))
+
+    assert result.status == "needs_review" and result.errors == []
+    assert {fact.field.value for fact in result.facts} == {"person.name", "appointment.position", "contact.email"}
+    assert all(fact.verification_status == "pending" for fact in result.facts)
 
 
 def test_idempotent_request_does_not_run_llm_again(setup):

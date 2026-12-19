@@ -1,6 +1,7 @@
 """Create a lightweight Word version of a generated meeting brief."""
 
 from pathlib import Path
+import re
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.etree import ElementTree as ET
 
@@ -9,6 +10,7 @@ from .models import DraftResult
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
+INVALID_XML_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 ET.register_namespace("w", W)
 ET.register_namespace("r", REL)
 
@@ -31,7 +33,9 @@ def _paragraph(body, text: str, *, size: int = 22, bold: bool = False, centered:
     ET.SubElement(run_properties, _tag("sz"), {_tag("val"): str(size)})
     ET.SubElement(run_properties, _tag("szCs"), {_tag("val"): str(size)})
     value = ET.SubElement(run, _tag("t"), {"{http://www.w3.org/XML/1998/namespace}space": "preserve"})
-    value.text = text
+    # PDF/HTML text can contain control characters forbidden by XML 1.0.
+    # Keep words readable while the original quote remains in the source snapshot.
+    value.text = INVALID_XML_TEXT.sub(" ", text)
     return paragraph
 
 
@@ -116,3 +120,22 @@ def build_word_document(draft: DraftResult, output_path: Path) -> Path:
         archive.writestr("_rels/.rels", ET.tostring(relationships, encoding="utf-8", xml_declaration=True))
         archive.writestr("word/document.xml", ET.tostring(document, encoding="utf-8", xml_declaration=True))
     return output_path
+
+
+def validate_word_document(path: Path) -> None:
+    """Check the DOCX package and the parts needed to open it in Word."""
+    with ZipFile(path) as archive:
+        if archive.testzip() is not None:
+            raise ValueError("corrupted_word_document")
+        types = ET.fromstring(archive.read("[Content_Types].xml"))
+        relationships = ET.fromstring(archive.read("_rels/.rels"))
+        document = ET.fromstring(archive.read("word/document.xml"))
+        if (types.tag != f"{{{CT}}}Types"
+                or not any(part.get("PartName") == "/word/document.xml"
+                           and part.get("ContentType") == "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+                           for part in types)
+                or not any(rel.get("Target") == "word/document.xml" and rel.get("Type", "").endswith("/officeDocument")
+                           for rel in relationships)
+                or document.tag != _tag("document") or document.find(_tag("body")) is None
+                or not document.findall(f".//{_tag('p')}")):
+            raise ValueError("invalid_word_document")

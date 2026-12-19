@@ -144,6 +144,58 @@ def test_probe_skips_404_and_director_pages():
     assert OfficialSiteDiscovery(fetcher)._probe_rector_paths("https://vuz.ru/") == "https://vuz.ru/about/rector/"
 
 
+def test_rector_probe_stops_after_consecutive_network_timeouts():
+    calls = []
+
+    class TimeoutFetcher:
+        def get(self, url, **kwargs):
+            calls.append(url)
+            return StealthResponse(url, 0, "", error="Connection timed out")
+
+    assert not OfficialSiteDiscovery(TimeoutFetcher())._probe_rector_paths("https://vuz.ru/")
+    assert calls == ["https://vuz.ru/rector/", "https://vuz.ru/ru/rector/"]
+
+
+def test_degraded_site_uses_search_instead_of_repeating_known_failed_pages(monkeypatch):
+    discovery = OfficialSiteDiscovery(FakeFetcher({}))
+    calls = []
+    monkeypatch.setattr(discovery, "_fetch_soup", lambda url: pytest.fail(f"Repeated fetch: {url}"))
+
+    def search(query, *, timeout):
+        calls.append((query, timeout))
+        return [("https://vuz.ru/management/head", "Ректор университета")]
+
+    monkeypatch.setattr(discovery, "_search", search)
+    assert discovery.find_rector_page("https://vuz.ru/", known_pages={
+        "https://vuz.ru/": None, "https://vuz.ru/sveden/struct/": None,
+    }, skip_probes=True) == "https://vuz.ru/management/head"
+    assert calls == [("site:vuz.ru ректор", 8)]
+
+
+def test_collection_checks_managers_first_when_root_and_structure_timeout(monkeypatch):
+    client = Mock(cancel_event=None, last_error="ReadTimeout: connection timed out", last_error_code="")
+    client.get.return_value = None
+    parser = UniversityParser(Settings(use_sqlite=False, use_cache=False, enable_playwright=False), client=client)
+    parser._base_url = "https://vuz.ru/"
+    parser._university_name = "Тестовый университет"
+    parser._get_page("https://vuz.ru/", "homepage")
+    parser._get_page("https://vuz.ru/sveden/struct/", "leadership")
+
+    def discover(self, name, short_name="", site_url="", *, known_pages, skip_probes):
+        assert parser.source_timed_out("https://vuz.ru/sveden/managers/")
+        assert skip_probes and known_pages["https://vuz.ru/"] is None
+        return None, site_url, ""
+
+    monkeypatch.setattr(OfficialSiteDiscovery, "discover", discover)
+    try:
+        parser._enrich_rector_from_web()
+        assert [call.args[0] for call in client.get.call_args_list] == [
+            "https://vuz.ru/", "https://vuz.ru/sveden/struct/", "https://vuz.ru/sveden/managers/",
+        ]
+    finally:
+        parser.close()
+
+
 # --- 7: официальный сайт -------------------------------------------------------
 def test_site_matching_requires_distinctive_words():
     name = "Уральский федеральный университет"

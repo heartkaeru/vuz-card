@@ -13,6 +13,7 @@ from .fragment_models import FragmentExtractionOutput, FragmentExtractionRequest
 from .models import Evidence, ExtractionResult, Fact, FactField, PipelineError, Subject, NonPersonSubject
 from .names import folded, person_name_in_quote
 from .evidence import literal_value_in_text
+from .structured_fragments import structured_fragment_ids
 
 BIOGRAPHY_FIELDS = {FactField.EDUCATION, FactField.DEGREE, FactField.TITLE, FactField.CAREER,
                     FactField.BIRTH_DATE, FactField.BIRTH_PLACE, FactField.EXPERIENCE, FactField.HONORS,
@@ -86,11 +87,16 @@ async def extract_with_fragments(pipeline, request: FragmentExtractionRequest, *
     for document in request.documents:
         source_hash = hashlib.sha256(document.text.encode("utf-8")).hexdigest()
         by_id = {f.fragment_id: f for f in document.fragments}
+        structured = (structured_fragment_ids(document, fields=request.fields,
+                                             project_contacts=request.project_structured_contacts)
+                      if pipeline.structured_fast_path else set())
         eligible = []
         for fragment in sorted(document.fragments, key=lambda f: f.start):
             if fragment.end - fragment.start > pipeline.max_fragment_size:
                 errors.append(PipelineError(source_id=document.source_id,
                                             chunk_id=fragment.fragment_id, code="fragment_too_large"))
+            elif fragment.fragment_id in structured:
+                processed_fragments.add((document.source_id, fragment.fragment_id))
             else:
                 eligible.append(fragment)
         for batch in batches(eligible, pipeline.fragment_chunk_size):
@@ -127,6 +133,8 @@ async def extract_with_fragments(pipeline, request: FragmentExtractionRequest, *
                     prompt,
                     payload,
                     schema,
+                    on_partial=lambda: errors.append(PipelineError(
+                        source_id=document.source_id, chunk_id=chunk_id, code="invalid_extraction_json")),
                 )
             except (ValidationError, LLMError) as exc:
                 errors.append(PipelineError(source_id=document.source_id, chunk_id=chunk_id,
@@ -377,7 +385,8 @@ async def extract_with_fragments(pipeline, request: FragmentExtractionRequest, *
             fact.verification_status = "conflict"
             fact.issues.append("multiple_head_candidates")
     return ExtractionResult(
-        schema_version="0.2", institution=request.institution, run=pipeline.run_info("extract-fragments-v6"),
+        schema_version="0.2", institution=request.institution,
+        run=pipeline.run_info("extract-fragments-v8-structured" if pipeline.structured_fast_path else "extract-fragments-v8"),
         facts=facts, gaps=list(dict.fromkeys(gaps)), errors=errors,
         complete=not errors and all(f.validation_status == "passed" for f in facts),
     )

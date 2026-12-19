@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from app.services.llm import AssistantPipeline
 from app.services.llm.client import FixtureProvider
 from app.services.llm.context_models import ContextExtractionRequest, ContextField
+from app.services.llm.context_extraction import distribute_context_budget, select_disclosure_fragments
 from app.services.llm.fragment_models import parse_extraction_request
 from app.services.llm.models import EntitySubject, ExtractionRequest, FactField, GenerationRequest
 from app.services.llm.pipeline import DraftValidationError
@@ -60,6 +61,58 @@ def test_context_keeps_candidate_status_and_exact_source_slices():
             assert evidence.quote == request.documents[0].text[evidence.start_offset:evidence.end_offset]
             assert evidence.url == str(request.documents[0].url)
             assert len(evidence.content_sha256) == 64
+
+
+def test_context_accepts_bare_array_without_disabling_scope_validation():
+    response = [proposal(), proposal(value="выдуманное значение")]
+    result = asyncio.run(AssistantPipeline(FixtureProvider([response])).extract_facts(example_request()))
+    assert any(f.validation_status == "passed" for f in result.facts)
+    assert any(f.validation_status == "failed" for f in result.facts)
+
+
+def test_flat_context_response_uses_same_scope_checks():
+    item = proposal()
+    subject = item.pop("subject")
+    flat = {**subject, **item}
+    bad = {**flat, "fragment_ids": ["unknown"]}
+    result = asyncio.run(AssistantPipeline(FixtureProvider([
+        {"facts": [flat, bad], "gaps": []}
+    ])).extract_facts(example_request()))
+    assert any(f.validation_status == "passed" for f in result.facts)
+    assert any("unknown_fragment_id" in f.issues for f in result.facts)
+
+
+def test_flat_context_response_with_missing_proofs_keeps_supported_items():
+    item = proposal()
+    subject = item.pop("subject")
+    flat = {**subject, **item}
+    unsupported = {**flat, "field": "project.name", "fragment_ids": []}
+    result = asyncio.run(AssistantPipeline(FixtureProvider([
+        {"facts": [flat, unsupported], "gaps": []}
+    ])).extract_facts(example_request()))
+    assert len(result.facts) == 1 and result.facts[0].validation_status == "passed"
+    assert not result.complete and result.errors[0].code == "invalid_context_json"
+
+
+def test_large_disclosure_table_keeps_only_relevant_rows_and_anchor():
+    document = example_request().documents[0]
+    blocks = ["Учебный университет", "Помещение | " + "оборудование " * 150,
+              "Количество мест в общежитии — 120 мест"]
+    text = "\n".join(blocks)
+    fragments = [{"fragment_id": str(i), "start": text.index(block), "end": text.index(block) + len(block),
+                  "institution_anchor_id": "0"} for i, block in enumerate(blocks)]
+    source = type(document).model_validate({**document.model_dump(), "url": "https://university.example/sveden/objects/",
+                                            "text": text, "fragments": fragments})
+    selected = select_disclosure_fragments(source, [ContextField.DORMITORY_CAPACITY])
+    assert [fragment.fragment_id for fragment in selected.fragments] == ["0", "2"]
+    assert selected.text == text
+
+
+def test_small_group_returns_unused_context_budget_to_larger_group():
+    request = example_request()
+    document = request.documents[0]
+    small = request.model_copy(update={"documents": [document.model_copy(update={"fragments": [document.fragments[0]]})]})
+    assert distribute_context_budget([small, request], 200, 4) == [1, 3]
 
 
 def test_context_parser_is_explicit_and_legacy_fields_stay_separate():
@@ -320,7 +373,7 @@ def test_context_generation_requires_opt_in_and_matching_entity_kind():
 def test_context_generation_sends_entity_values_but_no_unreviewed_quote_details():
     class RecordingProvider(FixtureProvider):
         async def complete(self, system, payload, schema):
-            assert "draft-context-v2" in system
+            assert "draft-context-v3" in system
             assert payload["facts"][1]["entity"]["name"] == "Лаборатория робототехники"
             assert "quote" not in json.dumps(payload)
             assert "fictional-context" not in json.dumps(payload)
@@ -328,7 +381,7 @@ def test_context_generation_sends_entity_values_but_no_unreviewed_quote_details(
 
     request = reviewed_request()
     draft = asyncio.run(AssistantPipeline(RecordingProvider([responses()[1]])).generate_materials(request))
-    assert draft.status == "draft" and draft.run.prompt_version == "draft-context-v2"
+    assert draft.status == "draft" and draft.run.prompt_version == "draft-context-v3"
     assert draft.schema_version == "0.3"
     assert set(draft.sources) == {f.fact_id for f in request.facts}
 
@@ -412,6 +465,20 @@ def test_equivalent_context_theses_are_not_duplicated_after_rendering():
     draft = asyncio.run(AssistantPipeline(FixtureProvider([output])).generate_materials(request))
     assert len(draft.slides[0].theses) == 1
     assert "ключевой" not in draft.slides[0].theses[0].text.casefold()
+
+
+def test_brief_word_limit_counts_deduplicated_context_statements():
+    request = reviewed_request()
+    request.facts[0].value = "исследования " * 300
+    output = responses()[1]
+    output["brief_sections"] = [{"title": "Профиль", "statements": [
+        {"text": "Профиль учреждения", "fact_ids": ["fact_1"]},
+        {"text": "Направление деятельности", "fact_ids": ["fact_1"]},
+        {"text": "Научная деятельность", "fact_ids": ["fact_1"]},
+    ]}]
+    draft = asyncio.run(AssistantPipeline(FixtureProvider([output])).generate_materials(request))
+    assert len(draft.brief_sections[0].statements) == 1
+    assert len(draft.brief_sections[0].statements[0].text.split()) < 800
 
 
 def test_mixed_brief_accepts_separate_leadership_and_context_statements():

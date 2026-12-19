@@ -560,6 +560,18 @@ class HTMLCleaner:
             return
 
         if name == "tr":
+            # Layout tables can contain complete disclosure tables in their cells.
+            # Read those as separate blocks, otherwise thousands of unrelated rows
+            # collapse into one string and structured ownership is lost.
+            if node.find("table") is not None:
+                for cell in node.find_all(["th", "td"], recursive=False):
+                    if cell.find("table") is None:
+                        text = self._node_text(cell)
+                        if text:
+                            blocks.append(Block("text", text))
+                    else:
+                        self._walk(cell, blocks, include_deputies)
+                return
             cells = []
             for cell in node.find_all(["th", "td"], recursive=False):
                 cell_text = self._node_text(cell)
@@ -569,14 +581,14 @@ class HTMLCleaner:
                 blocks.append(Block("table_row", " | ".join(cells)))
             return
 
-        if name in BLOCK_TAGS:
+        if name in BLOCK_TAGS and node.find("table") is None:
             text = self._node_text(node)
             if text:
                 blocks.append(Block(BLOCK_TAGS[name], text))
             return
 
         if name == "table":
-            directory = self._directory_table(node)
+            directory = self._directory_table(node) if node.find("table") is None else None
             if directory is not None:
                 blocks.extend(directory)
                 return
