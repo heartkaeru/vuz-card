@@ -55,6 +55,8 @@ class ContextDocument(SourceDocument):
     fragments: list[ContextFragment] = Field(min_length=1)
     # Optional scope assigned by collection for dedicated reference pages.
     fields: list[ContextField] | None = Field(default=None, min_length=1)
+    report_page_groups: dict[str, list[int]] = Field(default_factory=dict)
+    dossier_topic: Literal["profile", "projects"] | None = None
 
     @model_validator(mode="after")
     def valid_fragments(self):
@@ -116,3 +118,47 @@ class ContextFactProposal(StrictModel):
 class ContextExtractionOutput(StrictModel):
     facts: list[ContextFactProposal]
     gaps: list[str]
+
+
+def flatten_context_schema(schema):
+    """Expose one flat object per fact to the model, retain the internal typed subject."""
+    definitions = schema["$defs"]
+    subject = definitions.pop("ContextSubjectProposal")
+    fact = definitions["ContextFactProposal"]
+    del fact["properties"]["subject"]
+    fact["properties"] = {**subject["properties"], **fact["properties"]}
+    fact["required"] = [*subject["required"], *(key for key in fact["required"] if key != "subject")]
+    return schema
+
+
+def context_response_items(items):
+    """Normalize explicit field/subject representations without guessing values or IDs."""
+    result = []
+    field_names = {field.value for field in ContextField}
+    for raw in items:
+        if not isinstance(raw, dict):
+            result.append(raw)
+            continue
+        item = dict(raw)
+        subject = item.get("subject")
+        kind = item.get("entity_kind", subject if isinstance(subject, str) else None)
+        if (kind in ("institution", "project", "event") and isinstance(item.get("entity_name"), str)
+                and isinstance(item.get("entity_fragment_id"), str)
+                and (subject is None or subject == kind)):
+            item.pop("entity_kind", None)
+            item["subject"] = {"entity_kind": kind, "entity_name": item.pop("entity_name"),
+                               "entity_fragment_id": item.pop("entity_fragment_id")}
+        # A value-fragment selection is already an explicit evidence reference.
+        # Reuse that supplied ID when the model omitted the redundant list.
+        if ("fragment_ids" not in item or item["fragment_ids"] == []) and isinstance(item.get("value_fragment_id"), str):
+            item["fragment_ids"] = [item["value_fragment_id"]]
+        fields = [key for key in item if key in field_names]
+        # Some responses represent all properties of an entity as named keys.
+        # Only expand explicit scalar facts with the supplied common evidence IDs.
+        if "field" not in item and fields and isinstance(item.get("fragment_ids"), list):
+            common = {key: value for key, value in item.items() if key not in field_names}
+            if not set(common) - {"subject", "fragment_ids"} and all(isinstance(item[key], str) for key in fields):
+                result.extend({**common, "field": key, "value": item[key]} for key in fields)
+                continue
+        result.append(item)
+    return result

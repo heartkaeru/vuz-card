@@ -108,6 +108,26 @@ def test_model_cannot_supply_or_rewrite_a_quote():
     assert result.errors[0].code == "invalid_extraction_json"
 
 
+def test_bare_fact_array_uses_normal_evidence_validation():
+    req = request()
+    result = asyncio.run(AssistantPipeline(FixtureProvider([
+        [proposal(), proposal(refs=["invented"])]
+    ])).extract_facts(req))
+    assert any(f.validation_status == "passed" for f in result.facts)
+    assert any("unknown_fragment_id" in f.issues for f in result.facts)
+
+
+def test_malformed_item_does_not_discard_valid_proposal_from_same_batch():
+    req = request()
+    invalid = {**proposal(), "quote": "Invented"}
+    result = asyncio.run(AssistantPipeline(FixtureProvider([
+        {"facts": [proposal(), invalid], "gaps": []}
+    ])).extract_facts(req))
+    assert any(f.validation_status == "passed" for f in result.facts)
+    assert [error.code for error in result.errors] == ["invalid_extraction_json"]
+    assert not result.complete
+
+
 def test_unknown_fragment_is_rejected():
     result = extract([proposal(refs=["invented"])])
     assert result.facts[0].verification_status == "rejected"

@@ -1,6 +1,7 @@
 """Dossier grounding: separate biography paragraphs and qualified student counts."""
 
 import asyncio
+import hashlib
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -9,21 +10,23 @@ from pydantic import ValidationError
 from pptx import Presentation
 
 from app.services.llm.client import FixtureProvider
-from app.services.llm.context_extraction import select_report_measures
+from app.services.llm.context_extraction import batches, documents_for_context_group, select_report_measures
 from app.services.llm.context_models import ContextDocument, ContextExtractionRequest, ContextField
+from app.services.llm.dossier_sources import dossier_links, mark_dossier_biography
 from app.services.llm.fragment_models import FragmentExtractionRequest
 from app.services.llm.models import DraftResult, GenerationRequest, Institution
 from app.services.llm.pipeline import AssistantPipeline, DraftValidationError
 from app.services.llm.official_sources import (
-    official_basic_candidates, official_catalog_candidates, official_program_candidates,
-    official_reference_document, official_self_study_url,
+    enrich_official_catalog, official_basic_candidates, official_catalog_candidates, official_program_candidates,
+    official_profile_candidates, official_reference_document, official_self_study_url,
 )
+from app.services.llm.report_sources import official_student_totals, report_page_groups
 from app.services.meeting_pptx import build_meeting_presentation
 from parser.biography import mark_biography_subject
 from parser.cleaner import HTMLCleaner
 from parser.llm_adapter import to_llm_document
 from parser.institution_context import mark_institution_context
-from parser.models import UniversityData
+from parser.models import DocumentFragment, SourceDocument, UniversityData
 
 NAME = "Иванов Иван Иванович"
 INSTITUTION = {"id": "draft:dossier-test", "name": "Учебный университет", "card_version": 1}
@@ -61,6 +64,55 @@ def test_official_common_fields_use_disclosed_name_and_values():
     assert all(f.verification_status == "pending" and any(owner in e.quote for e in f.evidence) for f in candidates.values())
 
 
+def test_official_disclosure_matches_name_without_legal_qualifier():
+    url = "https://university.example/sveden/common/"
+    name = "Северный технический университет"
+    page = SimpleNamespace(final_url=url, text="""<main>
+        <p itemprop="fullName">Северный государственный технический университет</p>
+        <p>Дата создания: <span itemprop="regDate">10 июля 1930 г.</span></p></main>""")
+    institution = Institution(id="draft:source", name=name, card_version=1)
+    doc = official_reference_document(SimpleNamespace(get=lambda _: page), url, url, name, max_chars=4000)
+    fact, = official_basic_candidates([doc], institution, [])
+    assert fact.value == "10 июля 1930 г."
+    assert not list(official_basic_candidates([doc], institution.model_copy(update={"name": "Южный технический университет"}), []))
+
+
+def test_official_disclosure_table_uses_explicit_alias_and_primary_rows():
+    url = "https://university.example/sveden/common/"
+    doc = HTMLCleaner().to_document("""<main><table>
+        <tr><th>Полное наименование образовательной организации</th><td>Государственное образовательное учреждение высшего образования «Северный (Приозёрный) технический университет»</td></tr>
+        <tr><th>Сокращенное наименование образовательной организации (при наличии)</th><td>СТУ, Северный технический университет</td></tr>
+        <tr><th>Дата создания образовательной организации</th><td>10.07.1930</td></tr>
+        <tr><th>Адрес местонахождения образовательной организации</th><td>Город N, ул. Садовая, 12</td></tr>
+        <tr><th>Адрес местонахождения филиала</th><td>Город M, ул. Полевая, 2</td></tr>
+        </table></main>""", url=url, section="about")
+    institution = Institution(id="draft:source", name="Северный технический университет", card_version=1)
+    facts = {fact.field.value: fact for fact in official_basic_candidates([doc], institution, [])}
+    assert {key: fact.value for key, fact in facts.items()} == {
+        "institution.founded": "10.07.1930", "institution.location": "Город N, ул. Садовая, 12",
+        "institution.type": "образовательное учреждение высшего образования",
+    }
+    assert all(fact.verification_status == "pending" and any("Сокращенное наименование" in proof.quote
+               for proof in fact.evidence) for fact in facts.values())
+    assert not list(official_basic_candidates([doc], institution.model_copy(update={"name": "Южный технический университет"}), []))
+
+
+def test_standard_education_page_reuses_parser_microdata_without_own_specialty_list():
+    website = "https://university.example"
+    url = website + "/sveden/education/"
+    doc = HTMLCleaner().to_document("""<main><table><tr>
+        <td itemprop="eduCode">09.03.04</td><td itemprop="eduName">Программная инженерия</td>
+        <td itemprop="eduLevel">бакалавриат</td></tr></table></main>""", url=url, section="about")
+    card = UniversityData.model_validate({"university": {"name": INSTITUTION["name"], "url": website},
+                                         "documents": [doc]})
+    # main_html is intentionally excluded from serialized source snapshots.
+    card.documents = [doc]
+    enrich_official_catalog(card, website)
+    facts = list(official_catalog_candidates(card, Institution.model_validate(INSTITUTION), [],
+                                              {"institution.education_areas", "institution.education_levels"}))
+    assert {fact.value for fact in facts} == {"09.03.04 Программная инженерия", "бакалавриат"}
+
+
 def test_self_study_discovery_prefers_the_latest_head_office_report_on_official_site():
     page = SimpleNamespace(final_url="https://university.example/sveden/document/", text=r"""
         <div><a href="\reports\head.pdf">Скачать .PDF</a><a href="\reports\head.pdf.sig">ЭП</a>
@@ -71,6 +123,90 @@ def test_self_study_discovery_prefers_the_latest_head_office_report_on_official_
     """)
     assert official_self_study_url(SimpleNamespace(get=lambda _: page), "https://university.example") == (
         "https://university.example/reports/head.pdf")
+
+
+def test_dossier_discovery_follows_profile_project_and_icon_report_links():
+    website = "https://university.example/"
+    html = """<a href='http://university.example/about/?edit'>Об университете</a>
+        <a href='/research/projects'><img alt='Национальный проект'></a>
+        <a href='https://other.example/projects'>Научные проекты</a>"""
+    links = dossier_links(website, [(website, html)])
+    assert links["profile"] == [website + "about/"]
+    assert links["projects"] == [website + "research/projects"]
+    report = SimpleNamespace(final_url=website + "sveden/document/", text="""<table>
+        <tr><td>Отчёт о результатах самообследования за 2025 год</td><td><a href='/r25.pdf'><img></a></td></tr>
+        <tr><td>Отчёт о самообследовании филиала за 2026 год</td><td><a href='/r26.pdf'><img></a></td></tr>
+        <tr><td>Отчёт о самообследовании за 2024 год</td><td><a href='/r24.pdf'><img></a></td></tr></table>""")
+    assert official_self_study_url(SimpleNamespace(get=lambda _: report), website) == website + "r25.pdf"
+
+
+def test_biography_named_heading_accepts_natural_order_but_not_another_person():
+    doc = HTMLCleaner().to_document("""<main><h1>Иван Иванович Иванов: биография</h1>
+        <p>В 1980 году Иван Иванович окончил колледж.</p>
+        <p>Петров Петр Петрович окончил институт.</p>
+        <p>Начал карьеру в 1990 году.</p>
+        <p>В 1995 году Иван Иванович возглавлял лабораторию.</p>
+        <h2>История подразделения</h2><p>Работал в 2000 году.</p></main>""",
+        url="https://university.example/bio/", section="bio")
+    assert mark_dossier_biography(doc, NAME, dedicated=True)
+    selected = [doc.text[f.start:f.end] for f in doc.fragments if f.biography_subject]
+    assert any("окончил колледж" in block for block in selected)
+    assert any("возглавлял лабораторию" in block for block in selected)
+    assert not any("Петров" in block or "1990" in block or "2000" in block for block in selected)
+    FragmentExtractionRequest.model_validate({"schema_version": "0.2", "institution": INSTITUTION,
+                                              "documents": [to_llm_document(doc)]})
+
+
+def test_dated_total_table_uses_explicit_total_and_preserves_page_evidence():
+    blocks = ["Учебный университет. Отчёт за 2025 год",
+              "Общая численность студентов в университете в целом, представлена в табл. 2.1.",
+              "Информация о численности обучающихся (по данным на 31.12.2025 г.)\n"
+              "Количество обучающихся с детализацией по формам обучения    Всего\n"
+              "очная форма    очно-заочная форма    заочная форма",
+              "Бакалавриат    10    5    2    17\nИТОГО    10    5    2    17"]
+    text = "\n\n".join(blocks)
+    fragments = [DocumentFragment(fragment_id=f"f{i}", start=text.index(block), end=text.index(block)+len(block),
+                                  page_number=1 if i == 0 else 42, institution_anchor_id="f0")
+                 for i, block in enumerate(blocks)]
+    doc = SourceDocument(source_id="report", url="https://university.example/report.pdf", section="about",
+                         text=text, text_hash=hashlib.sha256(text.encode()).hexdigest(),
+                         file_sha256="a"*64, fragments=fragments)
+    institution = Institution.model_validate(INSTITUTION)
+    fact, = official_student_totals([doc], institution, [])
+    assert fact.value == "17" and fact.metric_context.period == "31.12.2025 г."
+    assert fact.verification_status == "pending" and fact.origin == "parser_projection"
+    assert [proof.page_number for proof in fact.evidence] == [42, 42, 42, 1]
+    assert all(proof.quote == text[proof.start_offset:proof.end_offset] for proof in fact.evidence)
+    assert not list(official_student_totals([doc], institution, [fact]))
+    # A missing explicit total is never replaced with an arithmetic sum.
+    doc.text = text.replace("ИТОГО", "ПЛАН ")
+    assert not list(official_student_totals([doc], institution, []))
+    groups = report_page_groups({1: blocks[0], 42: "\n".join(blocks[1:]), 90: "Результаты спортивных соревнований"})
+    assert groups["metrics"] == [42]
+
+
+def test_dated_enrollment_statement_preserves_scope_and_institution_alias():
+    blocks = ["Сокращенное наименование университета: Учебный университет, УУ",
+              "Общий контингент обучающихся УУ в 2025/2026 учебном году по основным образовательным программам "
+              "высшего образования с учетом филиалов составил 12 345 чел., в головной организации – 10 000 чел."]
+    text = "\n\n".join(blocks)
+    fragments = [DocumentFragment(fragment_id=f"f{i}", start=text.index(block), end=text.index(block)+len(block),
+                                  page_number=1+i, institution_anchor_id="f0") for i, block in enumerate(blocks)]
+    doc = SourceDocument(source_id="report", url="https://university.example/report.pdf", section="about",
+                         text=text, text_hash=hashlib.sha256(text.encode()).hexdigest(),
+                         file_sha256="a"*64, fragments=fragments)
+    institution = Institution.model_validate(INSTITUTION)
+    fact, = official_student_totals([doc], institution, [])
+    assert fact.value == "12 345"
+    assert fact.metric_context.period == "2025/2026 учебном году"
+    assert fact.metric_context.scope == "по основным образовательным программам высшего образования"
+    assert fact.metric_context.coverage == "с учетом филиалов" and fact.metric_context.unit == "чел."
+    assert fact.verification_status == "pending" and [proof.page_number for proof in fact.evidence] == [2, 1]
+    assert not list(official_student_totals([doc], institution, [fact]))
+    for replacement in (text.replace("обучающихся УУ", "обучающихся ХХ"),
+                        text.replace("с учетом филиалов", "без уточнения охвата")):
+        altered = doc.model_copy(update={"text": replacement})
+        assert not list(official_student_totals([altered], institution, []))
 
 
 def test_pdf_measure_routing_retains_title_anchor_and_late_page():
@@ -89,6 +225,88 @@ def test_pdf_measure_routing_retains_title_anchor_and_late_page():
 
     assert focused.text == text and [f.page_number for f in focused.fragments] == [1, 18]
     assert select_report_measures(doc, [ContextField.STUDENTS, ContextField.PROFILE]) is doc
+
+
+def test_automatic_report_routes_late_mission_and_project_pages_to_the_right_fields():
+    blocks = ["Учебный университет. Отчёт за 2025 год", "Образовательная организация. " * 80,
+              "Миссия Учебного университета — подготовка специалистов для промышленности.",
+              "Университет реализует научный проект «Новые материалы»."
+              ]
+    text = "\n\n".join(blocks)
+    fragments = [{"fragment_id": f"f{i}", "start": text.index(block), "end": text.index(block)+len(block),
+                  "page_number": (1, 2, 45, 70)[i], "institution_anchor_id": "f0"}
+                 for i, block in enumerate(blocks)]
+    doc = ContextDocument.model_validate({"source_id": "report", "url": "https://university.example/report.pdf",
+        "text": text, "retrieved_at": "2026-11-28T00:00:00Z", "file_sha256": "a" * 64, "section": "about",
+        "fragments": fragments, "report_page_groups": {"profile": [2, 45], "projects": [70]}})
+    focused, = documents_for_context_group([doc], "institution", [ContextField.PROFILE, ContextField.TYPE])
+    first = next(batches(focused, 2000))
+    assert [f.fragment_id for f in first][:2] == ["f0", "f2"]
+    project, = documents_for_context_group([doc], "project", [ContextField.PROJECT_NAME, ContextField.PROJECT_ROLE])
+    assert [f.fragment_id for f in project.fragments] == ["f3"]
+    assert project.fragments[0].institution_anchor_id is None
+
+
+def test_official_report_anchor_supports_registry_name_without_legal_qualifier():
+    blocks = ["Северный государственный технический университет", "Миссия — подготовка инженеров."]
+    text = "\n".join(blocks)
+    fragments = [{"fragment_id": f"f{i}", "start": text.index(block), "end": text.index(block)+len(block),
+                  "institution_anchor_id": "f0"} for i, block in enumerate(blocks)]
+    name = "Северный технический университет"
+    request = ContextExtractionRequest.model_validate({"institution": {**INSTITUTION, "name": name},
+        "documents": [{"source_id": "report", "url": "https://university.example/report.pdf", "text": text,
+                       "retrieved_at": "2026-11-28T00:00:00Z", "fragments": fragments}],
+        "fields": ["institution.profile"]})
+    fact = {"subject": {"entity_kind": "institution", "entity_name": name, "entity_fragment_id": "f0"},
+            "field": "institution.profile", "value": None, "value_fragment_id": "f1", "fragment_ids": ["f1"]}
+    wrong = {**fact, "subject": {**fact["subject"], "entity_name": "Южный технический университет"}}
+    result = asyncio.run(AssistantPipeline(FixtureProvider([{"facts": [fact, wrong], "gaps": []}])).extract_facts(request))
+    assert [f.validation_status for f in result.facts] == ["passed", "failed"]
+    assert "context_entity_not_in_anchor" in result.facts[1].issues
+
+
+def test_official_mission_uses_the_published_abbreviation_and_keeps_source_proofs():
+    doc = HTMLCleaner().to_document("""<main><p>Учебный университет</p>
+        <p>Сокращенное наименование: УУ</p>
+        <p>Миссия УУ — подготовка специалистов для промышленности и развитие прикладных исследований.</p>
+        <p>Миссия ДУ — развитие исследований и международных образовательных проектов.</p></main>""",
+        url="https://university.example/about/", section="about")
+    assert mark_institution_context(doc, INSTITUTION["name"])
+    doc.metadata["dossier_topic"] = "profile"
+    candidate, = official_profile_candidates([doc], Institution.model_validate(INSTITUTION), [])
+    assert candidate.value.startswith("Миссия УУ") and candidate.verification_status == "pending"
+    assert len(candidate.evidence) == 3 and all(e.quote == doc.text[e.start_offset:e.end_offset] for e in candidate.evidence)
+
+
+def test_numbered_research_topic_keeps_name_and_role_together_without_inventing_period():
+    label = 'TEST-2025-001 "Технологии производства"'
+    blocks = ["Программы и проекты, реализуемые образовательной организацией",
+              f"Тема фундаментальных научных исследований {label} во исполнение государственного задания № 12 от 19.01.2025."
+              " В 2024 году сотрудники выполнили работы по проекту."]
+    text = "\n".join(blocks)
+    fragments = [{"fragment_id": "list", "start": 0, "end": len(blocks[0])},
+                 {"fragment_id": "topic", "start": len(blocks[0])+1, "end": len(text),
+                  "entity_scope_id": "topic", "entity_anchor_id": "topic"}]
+    request = ContextExtractionRequest.model_validate({"institution": INSTITUTION,
+        "documents": [{"source_id": "projects", "url": "https://university.example/projects/", "text": text,
+                       "retrieved_at": "2026-11-28T00:00:00Z", "fragments": fragments,
+                       "section": "projects", "dossier_topic": "projects"}],
+        "fields": ["project.name", "project.role", "project.period"]})
+    subject = {"entity_kind": "project", "entity_name": "TEST-2025-001", "entity_fragment_id": "topic"}
+    response = {"facts": [{"subject": subject, "field": "project.role", "value": "во исполнение государственного задания", "fragment_ids": ["topic"]},
+                          {"subject": subject, "field": "project.period", "value": "2025", "fragment_ids": ["topic"]},
+                          {"subject": subject, "field": "project.period", "value": "от 19.01.2025", "fragment_ids": ["topic"]},
+                          {"subject": subject, "field": "project.period", "value": "2024", "fragment_ids": ["topic"]}], "gaps": []}
+    result = asyncio.run(AssistantPipeline(FixtureProvider([response])).extract_facts(request))
+    name = next(f for f in result.facts if f.field.value == "project.name")
+    role = next(f for f in result.facts if f.field.value == "project.role")
+    periods = {f.value: f for f in result.facts if f.field.value == "project.period"}
+    assert name.value == label and name.subject.entity_id == role.subject.entity_id
+    assert name.validation_status == role.validation_status == "passed"
+    assert "project_period_requires_explicit_statement" in periods["2025"].issues
+    assert "project_period_requires_explicit_statement" in periods["от 19.01.2025"].issues
+    assert periods["2024"].validation_status == "passed"
+    assert len(name.evidence) == 2
 
 
 def test_official_program_reference_keeps_subdomain_and_literal_title_anchor():

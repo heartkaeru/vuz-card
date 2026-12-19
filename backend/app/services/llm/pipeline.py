@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,7 +11,8 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from .client import JSONProvider, LLMError
-from .context_models import ContextExtractionRequest
+from .context_models import ContextExtractionOutput, ContextExtractionRequest, ContextFactProposal, context_response_items
+from .fragment_models import FragmentExtractionOutput, FragmentFactProposal
 from .context_render import context_statement, context_title
 from .names import folded, person_name_in_quote
 from .contacts import contact_statement
@@ -21,6 +23,7 @@ from .models import (
 )
 
 PROMPTS = Path(__file__).with_name("prompts")
+LOGGER = logging.getLogger(__name__)
 REVIEW_WINDOW_DAYS = 7
 
 
@@ -79,7 +82,7 @@ REPAIR_PROMPT = (
 )
 
 
-async def complete_validated(provider, model, prompt, payload, schema, attempts: int = 3):
+async def complete_validated(provider, model, prompt, payload, schema, attempts: int = 3, *, on_partial=None):
     """Запрашивает JSON и чинит ответ, если модель сломала формат.
 
     GigaChat периодически путает скобки и кавычки. Сначала пробуем локальные
@@ -90,16 +93,25 @@ async def complete_validated(provider, model, prompt, payload, schema, attempts:
     last_exc: Exception | None = None
     validation_exc: Exception | None = None
     previous_raw = ""
+    partial_result = None
+    cleaned = ""
     for attempt in range(max(1, attempts)):
         try:
             if attempt == 0 or not previous_raw:
                 raw = await provider.complete(prompt, payload, schema)
             else:
-                raw = await provider.complete(
-                    REPAIR_PROMPT, {"broken_json": previous_raw}, schema
-                )
+                repair_data = {"broken_json": previous_raw}
+                if validation_exc is not None:
+                    repair_data["validation_errors"] = [
+                        {"path": list(error["loc"]), "type": error["type"]}
+                        for error in validation_exc.errors(include_input=False, include_context=False,
+                                                           include_url=False)[:12]
+                    ]
+                raw = await provider.complete(REPAIR_PROMPT, repair_data, schema)
             previous_raw = raw
             cleaned = _strip_code_fence(raw)
+            if model in (ExtractionOutput, FragmentExtractionOutput, ContextExtractionOutput):
+                cleaned = normalize_extraction_envelope(cleaned, model=model)
             try:
                 return model.model_validate_json(cleaned)
             except ValidationError:
@@ -118,13 +130,76 @@ async def complete_validated(provider, model, prompt, payload, schema, attempts:
         except ValidationError as exc:
             validation_exc = validation_exc or exc
             last_exc = exc
+            if on_partial is not None:
+                candidate = partial_extraction(cleaned, model)
+                if candidate is not None and (partial_result is None
+                                              or len(candidate.facts) > len(partial_result.facts)):
+                    partial_result = candidate
+                # Missing evidence cannot be manufactured by a JSON repair call
+                # that sees only the previous response, not the original source.
+                problems = exc.errors(include_input=False, include_context=False, include_url=False)
+                if candidate is not None and problems and all(
+                    problem["loc"][-1:] == ("fragment_ids",) and problem["type"] in {"missing", "too_short"}
+                    for problem in problems
+                ):
+                    on_partial()
+                    return candidate
         except LLMError as exc:
             last_exc = validation_exc or exc
             # Транспортные и оборванные ответы нельзя исправить повторным
             # запросом на «починку JSON»; SDK уже выполняет сетевые повторы.
             break
+    if validation_exc is not None:
+        # Record validation paths and codes only, without source or model text.
+        LOGGER.warning("Model response validation failed: contract=%s source=%s errors=%s",
+                       model.__name__, payload.get("source_id", ""),
+                       [(list(error["loc"]), error["type"]) for error in
+                        validation_exc.errors(include_input=False, include_context=False, include_url=False)[:8]])
+    if partial_result is not None:
+        on_partial()
+        return partial_result
     assert last_exc is not None
     raise last_exc
+
+
+def normalize_extraction_envelope(text, *, model=None):
+    """Unwrap equivalent JSON produced by the model; validate every proposal afterwards."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(data, list):
+        data = {"facts": data, "gaps": []}
+    if not isinstance(data, dict) or not isinstance(data.get("facts"), list):
+        return text
+    data.setdefault("gaps", [])
+    if model is ContextExtractionOutput:
+        data["facts"] = context_response_items(data["facts"])
+    return json.dumps(data, ensure_ascii=False)
+
+
+def partial_extraction(text, model):
+    """Keep strictly typed proposals from a batch when its other items are malformed."""
+    item_model = {FragmentExtractionOutput: FragmentFactProposal,
+                  ContextExtractionOutput: ContextFactProposal}.get(model)
+    if item_model is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or set(data) - {"facts", "gaps"} or not isinstance(data.get("facts"), list):
+        return None
+    valid = []
+    for item in data["facts"]:
+        try:
+            valid.append(item_model.model_validate(item))
+        except ValidationError:
+            continue
+    if not valid:
+        return None
+    gaps = data.get("gaps", [])
+    return model(facts=valid, gaps=[gap for gap in gaps if isinstance(gap, str)] if isinstance(gaps, list) else [])
 
 
 def _fix_unclosed_keys(text: str) -> str:
@@ -276,6 +351,8 @@ def _strip_code_fence(raw: str) -> str:
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
+    if text.startswith("["):
+        return text
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
@@ -286,7 +363,8 @@ def _strip_code_fence(raw: str) -> str:
 class AssistantPipeline:
     def __init__(self, provider: JSONProvider, *, chunk_size: int = 12000,
                  overlap: int = 1000, max_chunks: int = 50, review_window_days: int = REVIEW_WINDOW_DAYS,
-                 max_fragment_size: int = 4000, fragment_chunk_size: int | None = None):
+                 max_fragment_size: int = 4000, fragment_chunk_size: int | None = None,
+                 structured_fast_path: bool = False):
         if (chunk_size < 100 or not 0 <= overlap < chunk_size // 2
                 or max_chunks < 1 or review_window_days < 1
                 or max_fragment_size < 100):
@@ -297,6 +375,7 @@ class AssistantPipeline:
         self.max_chunks = max_chunks
         self.max_fragment_size = max_fragment_size
         self.fragment_chunk_size = fragment_chunk_size or chunk_size
+        self.structured_fast_path = structured_fast_path
         self.review_window_days = review_window_days
 
     def run_info(self, prompt_version: str) -> RunInfo:
@@ -306,7 +385,9 @@ class AssistantPipeline:
     async def extract_facts(self, request: ExtractionRequest | ContextExtractionRequest,
                             *, progress_callback=None) -> ExtractionResult:
         if request.schema_version == "0.3":
-            from .context_extraction import context_field_groups, documents_for_context_group, extract_context
+            from .context_extraction import (
+                context_field_groups, distribute_context_budget, documents_for_context_group, extract_context,
+            )
 
             fields = getattr(request, "fields", None)
             if fields and len(fields) > 3:
@@ -319,11 +400,11 @@ class AssistantPipeline:
                 ]
                 if not groups:
                     return await extract_context(self, request, progress_callback=progress_callback)
-                base_limit, extra = divmod(self.max_chunks, len(groups))
-                for index, (group, documents) in enumerate(groups):
-                    allowed = {field.value for field in group}
-                    part = request.model_copy(update={"fields": group, "documents": documents})
-                    chunk_limit = base_limit + (1 if index < extra else 0)
+                parts = [request.model_copy(update={"fields": group, "documents": documents})
+                         for group, documents in groups]
+                limits = distribute_context_budget(parts, self.chunk_size, self.max_chunks)
+                for part, chunk_limit in zip(parts, limits):
+                    allowed = {field.value for field in part.fields}
                     result = await extract_context(
                         self, part, chunk_limit=chunk_limit, progress_callback=progress_callback,
                         interleave_sources=True,
@@ -544,11 +625,17 @@ class AssistantPipeline:
                 "type": "string", "enum": list(aliases),
             }
         try:
-            raw = await self.provider.complete(prompt, payload,
-                                               schema)
-            draft = DraftOutput.model_validate_json(raw)
+            draft = await complete_validated(self.provider, DraftOutput, prompt, payload, schema, attempts=1)
         except ValidationError:
-            raise DraftValidationError("invalid_draft_json") from None
+            # Rebuild from the approved input rather than repairing arbitrary
+            # output without the fact values and their allowed references.
+            retry_prompt = (prompt + "\nПредыдущий ответ не соответствовал схеме. Заново сформируй непустые "
+                            "brief_sections и slides по приведённой структуре, сохрани допустимые fact_ids. "
+                            "При отсутствии вопросов верни questions: [].")
+            try:
+                draft = await complete_validated(self.provider, DraftOutput, retry_prompt, payload, schema, attempts=1)
+            except ValidationError:
+                raise DraftValidationError("invalid_draft_json") from None
         fact_map = {fact.fact_id: fact for fact in request.facts}
         statements = [s for section in draft.brief_sections for s in section.statements]
         theses = [s for slide in draft.slides for s in slide.theses]
@@ -579,8 +666,6 @@ class AssistantPipeline:
                 if canonical is None:
                     raise DraftValidationError("context_statement_requires_single_entity")
                 statement.text = canonical
-        if len(" ".join(s.text for s in statements).split()) > 800:
-            raise DraftValidationError("brief_too_long")
         for part in [*draft.brief_sections, *draft.slides]:
             items = part.statements if hasattr(part, "statements") else part.theses
             unique, seen = [], set()
@@ -598,12 +683,16 @@ class AssistantPipeline:
             canonical_title = context_title(selected)
             if canonical_title is not None:
                 part.title = canonical_title
+        # A model may refer to a long source paragraph several times in one
+        # section. Count the unique, canonical statements that will be exported.
+        if sum(len(s.text.split()) for section in draft.brief_sections for s in section.statements) > 800:
+            raise DraftValidationError("brief_too_long")
         for question in draft.questions:
             self._validate_references(question.question, question.basis_fact_ids, fact_map)
         return DraftResult(
             **draft.model_dump(), schema_version=request.schema_version,
             institution=request.institution, meeting=request.meeting,
-            run=self.run_info("draft-context-v2" if has_context else "draft-v5"),
+            run=self.run_info("draft-context-v3" if has_context else "draft-v6"),
             sources={fid: f.evidence for fid, f in fact_map.items()},
             warnings=["Черновик: требуется проверка сотрудником. Ссылки и числа проверены "
                       "автоматически; смысловая подтверждённость всего текста не гарантируется."],

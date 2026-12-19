@@ -114,6 +114,16 @@ def host_is_excluded(host: str) -> bool:
     return any(host == domain or host.endswith("." + domain) for domain in EXCLUDED_DOMAINS)
 
 
+def service_subdomain(host: str) -> bool:
+    host = host.lower().strip(".").removeprefix("www.")
+    root = registrable_domain(host)
+    if not root or root == host:
+        return False
+    labels = host[:-(len(root) + 1)].split(".")
+    return bool(set(labels) & {"admission", "admissions", "admit", "apply", "abiturient", "priem",
+                               "enrollment", "lms", "moodle", "mail", "login", "library"})
+
+
 def distinctive_tokens(name: str) -> list[str]:
     return [
         token
@@ -215,7 +225,9 @@ class OfficialSiteDiscovery:
         self.fetcher = fetcher
 
     def discover(
-        self, university_name: str, short_name: str = "", site_url: str = ""
+        self, university_name: str, short_name: str = "", site_url: str = "", *,
+        known_pages: dict[str, BeautifulSoup | None] | None = None,
+        skip_probes: bool = False,
     ) -> tuple[Leadership | None, str, str]:
         """Ищет ректора. Если официальный сайт уже известен, он не ищется заново."""
 
@@ -223,7 +235,7 @@ class OfficialSiteDiscovery:
         if not site_url:
             LOGGER.info("Официальный сайт не найден: %s", university_name)
             return None, "", ""
-        rector_url = self.find_rector_page(site_url)
+        rector_url = self.find_rector_page(site_url, known_pages=known_pages, skip_probes=skip_probes)
         if not rector_url:
             LOGGER.info("Страница ректора не найдена: %s", site_url)
             return None, site_url, ""
@@ -234,11 +246,10 @@ class OfficialSiteDiscovery:
     # Официальный сайт
     # ------------------------------------------------------------------
     def find_site(self, university_name: str, short_name: str = "") -> str:
-        site = self._find_site(university_name, short_name)
-        return self._prefer_root(site, university_name, short_name) if site else ""
+        return self._find_site(university_name, short_name)
 
-    def _prefer_root(self, site: str, university_name: str, short_name: str) -> str:
-        """Поддомен (school.hse.ru) → основной сайт вуза (hse.ru), если он о том же вузе."""
+    def _prefer_root(self, site: str, university_name: str, short_name: str, *, checked=None, trusted=False) -> str:
+        """Prefer the institution's root; a service site cannot replace an unavailable root."""
 
         parsed = urlparse(site)
         host = parsed.netloc.lower().split(":")[0]
@@ -246,18 +257,43 @@ class OfficialSiteDiscovery:
         root = registrable_domain(bare)
         if not root or root == bare:
             return site
-        for candidate in (f"https://www.{root}/", f"https://{root}/"):
+        checked = checked if checked is not None else set()
+        for candidate in (f"https://{root}/", f"https://www.{root}/", f"http://{root}/"):
+            if candidate in checked:
+                continue
+            checked.add(candidate)
             verified = self._verify_site(candidate, university_name, short_name)
-            if verified:
+            if verified and not service_subdomain(urlparse(verified).hostname or ""):
                 return verified
-        return site
+        if service_subdomain(host):
+            return ""
+        if trusted or self._has_institution_disclosure(site, university_name, short_name):
+            return site
+        return ""
+
+    def _has_institution_disclosure(self, site, university_name, short_name):
+        """For a search-discovered subdomain, require its own institutional identity."""
+        response = self.fetcher.get(site.rstrip("/") + "/sveden/common/", timeout=8)
+        if not _response_ok(response):
+            return False
+        host = (urlparse(response.final_url or site).hostname or "").removeprefix("www.")
+        if host != (urlparse(site).hostname or "").removeprefix("www."):
+            return False
+        soup = BeautifulSoup(response.text, "lxml")
+        names = [node.get_text(" ", strip=True) for node in soup.select('[itemprop~=fullName], [itemprop~=shortName]')]
+        names.extend(row.get_text(" ", strip=True) for row in soup.select("tr")
+                     if re.search(r"полное\s+наименование|сокращ[её]нное\s+наименование", row.get_text(" ", strip=True), re.I))
+        return any(self._text_mentions(value, university_name, short_name) for value in names)
 
     def _find_site(self, university_name: str, short_name: str = "") -> str:
         if not normalize_whitespace(university_name) and not normalize_whitespace(short_name):
             return ""
+        checked: set[str] = set()
         wiki_site = self._wikipedia_site(university_name or short_name, short_name)
         if wiki_site:
-            return wiki_site
+            preferred = self._prefer_root(wiki_site, university_name, short_name, checked=checked, trusted=True)
+            if preferred:
+                return preferred
 
         queries = []
         if short_name:
@@ -265,7 +301,6 @@ class OfficialSiteDiscovery:
         if university_name:
             queries.append(f'"{university_name}" официальный сайт')
         queries.append(f"{short_name or university_name} официальный сайт")
-        checked: set[str] = set()
         for query in queries:
             for url, title in self._search(query):
                 parsed = urlparse(url)
@@ -278,10 +313,17 @@ class OfficialSiteDiscovery:
                 if not self._matches_name(title, host, university_name, short_name):
                     continue
                 checked.add(root)
+                if service_subdomain(host):
+                    preferred = self._prefer_root(root, university_name, short_name, checked=checked)
+                    if preferred:
+                        return preferred
+                    continue
                 # Заголовок выдачи может врать: подтверждаем по главной странице.
                 verified = self._verify_site(root, university_name, short_name)
                 if verified:
-                    return verified
+                    preferred = self._prefer_root(verified, university_name, short_name, checked=checked)
+                    if preferred:
+                        return preferred
         return ""
 
     def _verify_site(self, site_url: str, university_name: str, short_name: str = "") -> str:
@@ -294,12 +336,23 @@ class OfficialSiteDiscovery:
         if final.netloc and host_is_excluded(final.netloc.split(":")[0]):
             return ""
         soup = BeautifulSoup(response.text, "lxml")
-        head = " ".join(
+        def is_article(parent):
+            markers = " ".join([parent.get("id", ""), *parent.get("class", [])])
+            return (parent.name == "article"
+                    or re.search(r"(?:NewsArticle|BlogPosting)", parent.get("itemtype", ""))
+                    or re.search(r"(?:^|[\s_-])(?:news|article|story|post|blog)(?:$|[\s_-])", markers, re.I))
+
+        identity = " ".join(
             normalize_whitespace(node.get_text(" ", strip=True))
             for node in soup.find_all(["title", "h1"])[:5]
+            if not node.find_parent(is_article)
         )
-        text = f"{head} {normalize_whitespace(soup.get_text(' ', strip=True))[:8000]}"
-        if not self._text_mentions(text, university_name, short_name):
+        identity += " " + " ".join(
+            normalize_whitespace(node.get("content", ""))
+            for node in soup.find_all("meta", attrs={"property": "og:site_name"})
+        )
+        # A mention in a news item does not identify the owner of the website.
+        if not self._text_mentions(identity, university_name, short_name):
             return ""
         scheme = final.scheme or "https"
         return _origin(scheme, final.netloc or urlparse(site_url).netloc)
@@ -322,12 +375,19 @@ class OfficialSiteDiscovery:
     # ------------------------------------------------------------------
     # Страница ректора
     # ------------------------------------------------------------------
-    def find_rector_page(self, site_url: str) -> str:
-        probed = self._probe_rector_paths(site_url)
-        if probed:
-            return probed
+    def find_rector_page(self, site_url: str, *, known_pages=None, skip_probes=False) -> str:
+        if not skip_probes:
+            probed = self._probe_rector_paths(site_url)
+            if probed:
+                return probed
 
-        homepage = self._fetch_soup(site_url)
+        known_pages = known_pages or {}
+
+        def page(url):
+            key = canonical_url(url)
+            return known_pages[key] if key in known_pages else self._fetch_soup(url)
+
+        homepage = page(site_url)
         found = self._scan_page_for_rector(homepage, site_url, 12)
         if found:
             return found
@@ -336,7 +396,7 @@ class OfficialSiteDiscovery:
         for page_url in self._structure_pages(homepage, site_url):
             if page_url == site_url:
                 continue
-            structure = self._fetch_soup(page_url)
+            structure = page(page_url)
             found = self._scan_page_for_rector(structure, site_url, 0)
             if found:
                 return found
@@ -345,8 +405,18 @@ class OfficialSiteDiscovery:
         if found:
             return found
 
+        # A disclosure page may be reachable even while the root is down.
+        for url, soup in known_pages.items():
+            if soup is None or not is_same_domain(url, site_url):
+                continue
+            found = self._scan_page_for_rector(soup, url, 12)
+            if found and known_pages.get(canonical_url(found), True) is not None:
+                return found
+
         host = urlparse(site_url).netloc
-        for url, title in self._search(f"site:{host} ректор"):
+        query = f"site:{host} ректор"
+        hits = self._search(query, timeout=8) if skip_probes else self._search(query)
+        for url, title in hits:
             if not is_same_domain(url, site_url):
                 continue
             haystack = f"{url} {title}"
@@ -355,6 +425,8 @@ class OfficialSiteDiscovery:
             ):
                 continue
             if self._is_news_url(url):
+                continue
+            if canonical_url(url) in known_pages and known_pages[canonical_url(url)] is None:
                 continue
             return url
         return ""
@@ -437,6 +509,7 @@ class OfficialSiteDiscovery:
         """Проверяет типовые адреса страницы ректора без ручных ссылок."""
 
         base = site_url.rstrip("/")
+        consecutive_timeouts = 0
         for path in (
             "/rector/",
             "/ru/rector/",
@@ -448,6 +521,12 @@ class OfficialSiteDiscovery:
         ):
             url = base + path
             response = self.fetcher.get(url, timeout=12)
+            if not response.status_code and re.search(r"Timeout|timed out|curl: \(28\)", response.error or "", re.I):
+                consecutive_timeouts += 1
+                if consecutive_timeouts >= 2:
+                    break
+            else:
+                consecutive_timeouts = 0
             # 404/«мягкий 404» с редиректом на главную — не страница ректора.
             if not _response_ok(response):
                 continue
@@ -948,12 +1027,12 @@ class OfficialSiteDiscovery:
             return {}
         return json.loads(response.text)
 
-    def _search(self, query: str) -> list[tuple[str, str]]:
+    def _search(self, query: str, *, timeout: float = 30) -> list[tuple[str, str]]:
         """Веб-поиск: Яндекс → Google → Bing → DuckDuckGo (первый без капчи)."""
 
         from .news_search import NewsSearch
 
-        hits = NewsSearch(self.fetcher).web_search(query)
+        hits = NewsSearch(self.fetcher, timeout=timeout).web_search(query)
         return [(_clean_url(hit.url), hit.title) for hit in hits if _clean_url(hit.url).startswith("http")]
 
     @staticmethod

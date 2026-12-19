@@ -21,7 +21,8 @@ from .contacts import CONTACT_ROW_OWNER, refine_contact_hints
 from .evidence import literal_value_in_text
 from .fragment_models import FragmentDocument, FragmentExtractionRequest, parse_extraction_request
 from .models import INSTITUTION_METRICS, FactField, GenerationRequest, Institution, MeetingContext
-from .official_sources import official_basic_candidates, official_catalog_candidates, official_program_candidates
+from .official_sources import official_basic_candidates, official_catalog_candidates, official_profile_candidates, official_program_candidates
+from .report_sources import official_student_totals
 from .pipeline import REVIEW_WINDOW_DAYS, AssistantPipeline, DraftValidationError
 from .render import render_accepted_facts_draft
 from .workflow_models import ResearchRun, ReviewBatch, WorkflowError
@@ -29,14 +30,17 @@ from .changes import compare_run, effective_facts, head_key, person_aliases, per
 
 
 LOGGER = logging.getLogger(__name__)
+DRAFT_RESPONSE_ERRORS = {"invalid_draft_json", "empty_material", "brief_too_long", "internal_fact_id_in_text",
+                         "unknown_fact_reference", "unsupported_number", "context_statement_requires_single_entity"}
 DIRECTORY_SCOPE = re.compile(r"(?:/sveden/(?:struct|employees|pedagog)|/(?:structure|directory|staff|employees))(?:/|$)")
 REFERENCE_FIELDS = {
+    "common": ["institution.type", "institution.location", "institution.founded"],
     "education": ["institution.education_areas", "institution.education_levels", "institution.students",
                   "institution.budget_students", "institution.teaching_staff"],
     "objects": ["institution.dormitory_capacity", "institution.dormitory_occupancy"],
 }
 ACTING_HEAD_PREFIX = r"(?:и\.\s*о\.|врио|(?:временно\s+)?исполняющ(?:ий|ая)\s+обязанности)\s*"
-RECTORATE_ROW = re.compile(r"ректорат\s*\|\s*(?P<name>[^|]+)\|\s*(?P<position>[^|]+)(?:\|.*)?", re.I | re.S)
+RECTORATE_ROW = re.compile(r"(?:\d+\s*\|\s*)?ректорат\s*\|\s*(?P<name>[^|]+)\|\s*(?P<position>[^|]+)(?:\|.*)?", re.I | re.S)
 DEPUTY_POSITION = re.compile(rf"(?:{ACTING_HEAD_PREFIX})?проректор(?:\s+по\b.+)?", re.I)
 RECTOR_POSITION = re.compile(rf"ректор|{ACTING_HEAD_PREFIX}ректор[а]?", re.I)
 MEETING_DIRECTORY_ROLE = re.compile(
@@ -48,23 +52,24 @@ NAVIGATION_LABELS = re.compile(
     r"\b(?:абитуриентам|поступающим|студентам|сотрудникам|преподавателям|"
     r"расписание|личный кабинет)\b"
 )
+COOKIE_NOTICE = re.compile(r"\b(?:cookie|куки|веб-аналитик\w*|персональн\w* данн\w*)\b", re.I)
 
 
 def documents_for(card, mode):
     result = []
     for document in card.documents:
         labels = {document.category, document.section}
-        leadership = bool(labels & {"leadership", "contacts", "biography"})
+        leadership = bool(labels & {"leadership", "contacts", "biography", "bio"})
         context = bool(labels & {"organization", "about", "homepage", "programs", "research", "projects",
                                 "grants", "project_news", "partnerships", "achievements", "events", "news"})
         unknown = not leadership and not context
-        hints = any(f.contact_hints for f in document.fragments)
+        hints = any(f.contact_hints or f.biography_subject or f.leadership_position for f in document.fragments)
         if (mode == "0.2" and (leadership or hints or unknown)
                 or mode == "0.3" and (context or unknown)):
             result.append(document)
     if mode == "0.2":
         result.sort(key=lambda d: 0 if d.section == "leadership" else
-                    1 if d.category == "leadership" else 2 if d.category == "contacts" else 3)
+                    1 if d.section in {"bio", "biography"} or d.category == "leadership" else 2 if d.category == "contacts" else 3)
     else:
         # Reserve the extraction budget for reports and profile pages before homepage text.
         result.sort(key=lambda d: 0 if d.file_sha256 else
@@ -72,13 +77,22 @@ def documents_for(card, mode):
     return result
 
 
-def prepare_leadership_documents(documents, *, meeting_profile):
+def prepare_leadership_documents(documents, *, meeting_profile, contact_only_sources=(), diagnostics=None):
     selected = []
     for document in documents:
         fragments = document["fragments"]
         path = urlsplit(document["url"]).path.rstrip("/")
+        ignored_hints = 0
         for fragment in fragments:
             quote = document["text"][fragment["start"]:fragment["end"]]
+            # A malformed parser hint cannot invalidate other grounded rows.
+            # Keep only hints whose actual values occur in the referenced fragment.
+            before = len(fragment.get("contact_hints", []))
+            fragment["contact_hints"] = [
+                hint for hint in fragment.get("contact_hints", []) if literal_value_in_text(
+                    hint["value"], quote, email=hint["field"] == "contact.email")
+            ]
+            ignored_hints += before - len(fragment["contact_hints"])
             refine_contact_hints(fragment, quote)
             if path == "/sveden/struct" and not fragment.get("leadership_position") and not fragment.get("subject_department"):
                 row = RECTORATE_ROW.fullmatch(quote.strip())
@@ -87,6 +101,30 @@ def prepare_leadership_documents(documents, *, meeting_profile):
                     if looks_like_person_name(name) and (RECTOR_POSITION.fullmatch(position)
                                                          or DEPUTY_POSITION.fullmatch(position)):
                         fragment["leadership_position"] = {"person_name": name, "position": position}
+        if ignored_hints:
+            LOGGER.warning("Контактные подсказки без подтверждения исключены: источник=%s, число=%d",
+                           document["source_id"], ignored_hints)
+            if diagnostics is not None and "0.2:invalid_parser_llm_contract" not in diagnostics:
+                diagnostics.append("0.2:invalid_parser_llm_contract")
+        if (meeting_profile and document["source_id"] in contact_only_sources
+                and path == "/sveden/objects"):
+            # Facility inventories contain equipment dimensions and serial numbers,
+            # not leadership or meeting contacts. Profile extraction still sees them.
+            continue
+        # A profile/catalog page can enter 0.2 because of a few contact hints.
+        # Its unrelated tables and prose belong to 0.3, not repeated leadership calls.
+        if meeting_profile and document["source_id"] in contact_only_sources and not DIRECTORY_SCOPE.search(path):
+            relevant = [f for f in fragments if f.get("contact_hints") or f.get("leadership_position")
+                        or f.get("biography_subject")]
+            if not relevant:
+                continue
+            ids = {f["fragment_id"] for f in relevant}
+            ids.update(fid for f in relevant for hint in f.get("contact_hints", ())
+                       for fid in hint.get("context_fragment_ids", ()))
+            ids.update(f["biography_subject"]["anchor_fragment_id"] for f in relevant
+                       if f.get("biography_subject"))
+            fragments = [f for f in fragments if f["fragment_id"] in ids]
+            document["fragments"] = fragments
         if meeting_profile and DIRECTORY_SCOPE.search(path):
             relevant = [
                 fragment for fragment in fragments
@@ -113,12 +151,25 @@ def prepare_leadership_documents(documents, *, meeting_profile):
 
 def skip_shared_navigation(documents):
     """Omit repeated navigation fragments from prompts while preserving source offsets."""
+    def protected_fragments(fragments):
+        anchors = {fragment.get(field) for fragment in fragments
+                   for field in ("institution_anchor_id", "entity_anchor_id")}
+        anchors.update(fragment["biography_subject"]["anchor_fragment_id"] for fragment in fragments
+                       if fragment.get("biography_subject"))
+        anchors.update(fid for fragment in fragments for hint in fragment.get("contact_hints", ())
+                       for fid in hint.get("context_fragment_ids", ()))
+        return {fragment["fragment_id"] for fragment in fragments
+                if fragment["fragment_id"] in anchors or fragment.get("leadership_position")
+                or fragment.get("biography_subject") or fragment.get("contact_hints")}
+
     by_prefix = {}
+    by_suffix = {}
     for document in documents:
         text = document["text"]
         if len(text) >= 1024:
             host = (urlsplit(document["url"]).hostname or "").removeprefix("www.")
             by_prefix.setdefault((host, text[:1024]), []).append(document)
+            by_suffix.setdefault((host, text[-512:]), []).append(document)
     for group in by_prefix.values():
         if len({document["url"] for document in group}) < 2:
             continue
@@ -129,16 +180,55 @@ def skip_shared_navigation(documents):
             fragments = document["fragments"]
             if not any(fragment["end"] > len(prefix) for fragment in fragments):
                 continue
-            anchors = {fragment.get(field) for fragment in fragments
-                       for field in ("institution_anchor_id", "entity_anchor_id")}
-            anchors.update(fragment["biography_subject"]["anchor_fragment_id"] for fragment in fragments
-                           if fragment.get("biography_subject"))
-            anchors.update(fid for fragment in fragments for hint in fragment.get("contact_hints", ())
-                           for fid in hint.get("context_fragment_ids", ()))
+            protected = protected_fragments(fragments)
             document["fragments"] = [fragment for fragment in fragments
-                                     if fragment["end"] > len(prefix) or fragment["fragment_id"] in anchors
-                                     or fragment.get("leadership_position") or fragment.get("biography_subject")
-                                     or fragment.get("contact_hints")]
+                                     if fragment["end"] > len(prefix) or fragment["fragment_id"] in protected]
+    for group in by_suffix.values():
+        if len({document["url"] for document in group}) < 2:
+            continue
+        suffix = commonprefix([document["text"][::-1] for document in group])[::-1]
+        notice = COOKIE_NOTICE.search(suffix)
+        if not notice:
+            continue
+        # Remove only a repeated footer containing explicit cookie/privacy text.
+        for document in group:
+            boundary = len(document["text"]) - len(suffix)
+            fragments = document["fragments"]
+            protected = protected_fragments(fragments)
+            retained = [fragment for fragment in fragments if fragment["start"] < boundary
+                        or fragment["fragment_id"] in protected]
+            if retained:
+                document["fragments"] = retained
+
+
+def bind_context_headings(document, source, items):
+    """Tie adjacent paragraphs to an explicit, parsed event/project heading."""
+    fragments = document["fragments"]
+    if any(fragment.get("entity_scope_id") for fragment in fragments):
+        return
+    url = document["url"].rstrip("/")
+    titles = {" ".join(item.title.casefold().split()) for item in items if item.title
+              and url in {item.url.rstrip("/"), item.source_url.rstrip("/")}}
+    if source.metadata.get("dossier_topic") == "projects":
+        # A specific quoted project/research title is a local heading, not a
+        # scope for the entire project directory or a generic menu.
+        titles.update(" ".join(f.heading.casefold().split()) for f in source.fragments
+                      if re.search(r"^(?:тема\s+.*научн\w*\s+исследован\w*|проект\s+|научн\w*\s+проект\s+).*[«\"]", f.heading, re.I))
+    if not titles:
+        return
+    original = {f.fragment_id: f for f in source.fragments}
+    anchor = None
+    for fragment in fragments:
+        original_fragment = original[fragment["fragment_id"]]
+        heading = " ".join(original_fragment.heading.casefold().split())
+        text = document["text"][fragment["start"]:fragment["end"]]
+        if heading in titles and " ".join(text.casefold().split()) == heading:
+            anchor = (heading, fragment["fragment_id"])
+        elif anchor is not None and heading != anchor[0]:
+            anchor = None
+        if anchor:
+            fragment["entity_scope_id"] = f'{document["source_id"]}:{anchor[1]}'
+            fragment["entity_anchor_id"] = anchor[1]
 
 
 def prioritize_review(facts):
@@ -220,8 +310,15 @@ class LLMWorkflow:
                                          card_version=run.institution.card_version, schema_version=mode)
                 payload["institution"] = run.institution.model_dump(mode="json")
                 if mode == "0.2":
+                    contact_only_sources = {document.source_id for document in selected
+                                            if (document.section == "bio" or not {document.section, document.category}
+                                            & {"leadership", "contacts", "biography"})
+                                            and any(f.contact_hints or f.biography_subject or f.leadership_position
+                                                    for f in document.fragments)}
                     payload["documents"] = prepare_leadership_documents(
                         payload["documents"], meeting_profile=meeting_profile,
+                        contact_only_sources=contact_only_sources,
+                        diagnostics=errors,
                     )
                     if not payload["documents"]:
                         errors.append(f"{mode}:no_source_documents")
@@ -232,31 +329,44 @@ class LLMWorkflow:
                     payload["project_structured_contacts"] = True
                 elif context_fields is not None:
                     payload["fields"] = context_fields
+                    # Source-specific projections already provide a bounded catalog
+                    # and the official basic fields. Other source pages still go to
+                    # the model for additional evidence.
+                    projected = list(official_basic_candidates(stage_card.documents, run.institution, []))
+                    projected.extend(official_catalog_candidates(stage_card, run.institution, [], set(context_fields)))
+                    covered = {}
+                    for fact in projected:
+                        for proof in fact.evidence:
+                            covered.setdefault(str(proof.url).rstrip("/"), set()).add(fact.field.value)
                     if meeting_profile:
                         skip_shared_navigation(payload["documents"])
-                    # Detail-page URLs come from individual project/event items, not section listings.
-                    detail_urls = {
-                        item.url.rstrip("/"): item.title
-                        for item in (*card.projects, *card.events)
-                        if item.url and item.title
-                    }
+                    by_source = {document.source_id: document for document in stage_card.documents}
                     for document in payload["documents"]:
+                        report_groups = by_source[document["source_id"]].metadata.get("report_page_groups")
+                        if report_groups:
+                            document["report_page_groups"] = json.loads(report_groups)
+                        dossier_topic = by_source[document["source_id"]].metadata.get("dossier_topic")
+                        if dossier_topic:
+                            document["dossier_topic"] = dossier_topic
                         if meeting_profile:
-                            section = re.match(r"^/sveden/(education|objects)(?:/|$)", urlsplit(document["url"]).path)
+                            section = re.match(r"^/sveden/(common|education|objects)/?$", urlsplit(document["url"]).path)
                             if section:
-                                document["fields"] = REFERENCE_FIELDS[section[1]]
+                                field_scope = REFERENCE_FIELDS[section[1]]
+                                missing = [field for field in field_scope
+                                           if field not in covered.get(document["url"].rstrip("/"), ())]
+                                document["fields"] = missing or field_scope
+                                if not missing:
+                                    document["_projection_only"] = True
                             elif document.get("section") == "programs":
                                 document["fields"] = ["institution.education_areas", "institution.education_levels"]
-                        title = detail_urls.get(document["url"].rstrip("/"))
-                        if not title or not literal_value_in_text(title, document["title"]):
-                            continue
-                        fragments = document["fragments"]
-                        anchor = next((fragment for fragment in fragments
-                                       if literal_value_in_text(title, document["text"][fragment["start"]:fragment["end"]])), None)
-                        if anchor and not any(fragment.get("entity_scope_id") for fragment in fragments):
-                            for fragment in fragments:
-                                fragment["entity_scope_id"] = document["source_id"]
-                                fragment["entity_anchor_id"] = anchor["fragment_id"]
+                        bind_context_headings(document, by_source[document["source_id"]], (*card.projects, *card.events))
+                    if meeting_profile:
+                        remaining = [document for document in payload["documents"]
+                                     if not document.pop("_projection_only", False)]
+                        # The common all-projected case still needs a valid request;
+                        # preserve a matching document if no other sources exist.
+                        if remaining:
+                            payload["documents"] = remaining
                 try:
                     if mode == "0.2":
                         valid_documents = []
@@ -266,7 +376,8 @@ class LLMWorkflow:
                             except ValidationError:
                                 LOGGER.warning("Документ исключён из извлечения руководства: запуск=%s, источник=%s",
                                                run_id, document["source_id"])
-                        if len(valid_documents) != len(payload["documents"]):
+                        if (len(valid_documents) != len(payload["documents"])
+                                and f"{mode}:invalid_parser_llm_contract" not in errors):
                             errors.append(f"{mode}:invalid_parser_llm_contract")
                         if not valid_documents:
                             continue
@@ -285,9 +396,13 @@ class LLMWorkflow:
                         fields = set(context_fields) if context_fields is not None else set(FactField)
                         facts.extend(f for f in official_basic_candidates(stage_card.documents, run.institution, facts)
                                      if f.field in fields)
+                        if FactField.PROFILE in fields:
+                            facts.extend(official_profile_candidates(stage_card.documents, run.institution, facts))
                         if FactField.EDUCATION_AREAS in fields:
                             facts.extend(official_program_candidates(stage_card.documents, run.institution, facts))
                         facts.extend(official_catalog_candidates(stage_card, run.institution, facts, fields))
+                        if FactField.STUDENTS in fields:
+                            facts.extend(official_student_totals(stage_card.documents, run.institution, facts))
                 except ValidationError:
                     errors.append(f"{mode}:invalid_parser_llm_contract")
                 except LLMError as exc:
@@ -502,12 +617,12 @@ class LLMWorkflow:
                                     facts=selected, meeting=meeting or MeetingContext())
         try:
             draft = await self.pipeline.generate_materials(request)
-        except DraftValidationError as exc:
-            if str(exc) != "unsupported_number":
+        except (DraftValidationError, LLMError) as exc:
+            if isinstance(exc, DraftValidationError) and str(exc) not in DRAFT_RESPONSE_ERRORS:
                 raise
-            LOGGER.warning("Черновик модели отклонён из-за неподтверждённого числа; использованы принятые факты: запуск=%s",
-                           run_id)
-            draft = render_accepted_facts_draft(request)
+            LOGGER.warning("Черновик модели не получен или отклонён; использованы принятые факты: запуск=%s, причина=%s",
+                           run_id, str(exc))
+            draft = render_accepted_facts_draft(request, reason=str(exc))
         draft.presentation_variant = presentation_variant
         if run.target_kind == "draft":
             draft.warnings.append("Черновое исследование: личность и реквизиты учреждения не подтверждены в реестре CRM.")

@@ -78,7 +78,7 @@ def test_matching_product_is_allowed_only_with_its_own_fact(catalog_id, value):
 
     assert result.basis_fact_ids == [initiative.fact_id]
     assert set(OPERATIONAL_TOPICS) & provider.catalog.keys() == {catalog_id}
-    assert provider.catalog[catalog_id]["required_basis_fact_ids"] == [initiative.fact_id]
+    assert provider.catalog[catalog_id]["required_basis_fact_ids"] == ["fact_1"]
     assert result.rationale == (value if catalog_id != "sber-payroll" else "Вуз уже реализует проект.")
 
     provider.basis = [general.fact_id]
@@ -109,6 +109,23 @@ def test_regional_case_must_belong_to_the_selected_product():
     provider.regional_case_id = "siberia-university-workshops"
     with pytest.raises(LLMError, match="invalid_partnership_response"):
         asyncio.run(match_partnership(provider, [program], MeetingContext()))
+
+
+def test_direct_empty_array_is_valid_and_short_ids_resolve_to_saved_facts():
+    program = fact("fact_" + "a" * 32, FactField.EDUCATION_AREAS, "Информатика и вычислительная техника")
+
+    class ArrayProvider(MatchProvider):
+        async def complete(self, system, payload, schema):
+            assert payload["facts"][0]["fact_id"] == "fact_1"
+            assert schema["$defs"]["MatchProposal"]["properties"]["basis_fact_ids"]["items"]["enum"] == ["fact_1"]
+            if self.catalog_id is None:
+                return "[]"
+            response = json.loads(await super().complete(system, payload, schema))
+            return json.dumps(response["matches"])
+
+    assert asyncio.run(match_partnership(ArrayProvider(), [program], MeetingContext())) == []
+    match, = asyncio.run(match_partnership(ArrayProvider("school-21", ["fact_1"]), [program], MeetingContext()))
+    assert match.basis_fact_ids == [program.fact_id]
 
 
 def test_banking_practice_needs_a_matching_spo_program():

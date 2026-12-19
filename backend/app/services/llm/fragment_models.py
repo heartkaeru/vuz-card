@@ -10,7 +10,7 @@ from .models import (
     ContactOwner, ExtractionRequest, FactField, NonPersonSubject, SourceDocument,
     StrictModel, Subject,
 )
-from .names import person_name_in_quote
+from .names import biography_name_in_quote, person_name_in_quote
 from .evidence import literal_value_in_text
 
 
@@ -77,7 +77,7 @@ class FragmentDocument(SourceDocument):
             if fragment.biography_subject:
                 bio = fragment.biography_subject
                 anchor = by_id.get(bio.anchor_fragment_id)
-                if anchor is None or not person_name_in_quote(bio.person_name, self.text[anchor.start:anchor.end]):
+                if anchor is None or not biography_name_in_quote(bio.person_name, self.text[anchor.start:anchor.end]):
                     raise ValueError("Biography subject is absent from its source anchor")
             for hint in fragment.contact_hints:
                 if any(fid not in by_id for fid in hint.context_fragment_ids):
