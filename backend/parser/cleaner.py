@@ -353,6 +353,9 @@ class HTMLCleaner:
                     elif selector == "header" and node.find_parent(["article", "main"]) is not None:
                         # Шапка статьи (заголовок, дата) — часть контента, а не сайта.
                         continue
+                    elif selector == "header" and node.select_one("main, [role='main'], .mid1"):
+                        # Some university sites wrap the entire page in a header.
+                        node.unwrap()
                     else:
                         node.decompose()
             except Exception:  # noqa: BLE001 - некорректный селектор не критичен

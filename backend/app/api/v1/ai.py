@@ -132,6 +132,8 @@ def get_collector():
         # а занимают минуты: в этом сценарии они не нужны.
         settings.use_aggregators = False
         settings.use_news_search = False
+        # Каталог Сбера не является свидетельством участия конкретного вуза.
+        settings.use_sber_projects = False
         client = HttpClient(settings, session=public_site_session()) if public_site_only else None
         parser = UniversityParser(settings, client=client)
         if cancel_event is not None:
@@ -377,6 +379,9 @@ async def collect_job(repository, pipeline, collector, card, job_id, leadership_
             raise asyncio.CancelledError
         LOGGER.info("Source collection completed: job_id=%s elapsed_seconds=%.2f documents=%d warnings=%d errors=%d",
                     job_id, perf_counter() - started, len(parsed.documents), len(parsed.warnings), len(parsed.errors))
+        # A general crawl skips detail pages. Never replace a dedicated catalogue with this subset.
+        if getattr(parsed, "projects", None):
+            repository.save_project_catalog(card["id"], parsed.projects, [], initial=True)
         for parse_warning in parsed.warnings:
             LOGGER.warning("Предупреждение парсера: вуз=%s, причина=%s",
                            card["name"], describe_error(parse_warning))
@@ -653,6 +658,69 @@ async def get_card(card_id: str, repository=Depends(get_repository)):
     return {**card, "job": repository.card_job(card_id),
             "run": run.model_dump(mode="json") if run else None,
             "approved_facts": effective_facts(run) if run else []}
+
+
+_catalog_jobs: set[str] = set()
+_catalog_lock = threading.Lock()
+
+
+def catalog_state(repository, card_id):
+    with _catalog_lock:
+        data = repository.project_catalog(card_id)
+        data["updating"] = [key for key in ("university", "sber")
+                            if ("sber" if key == "sber" else card_id) in _catalog_jobs]
+    return data
+
+
+@router.get("/cards/{card_id}/projects")
+async def card_projects(card_id: str, repository=Depends(get_repository)):
+    return await checked_async(lambda: catalog_state(repository, card_id))
+
+
+def refresh_catalog(repository, card, source):
+    settings = Settings.from_env()
+    settings.use_news_search = settings.use_aggregators = settings.use_cache = settings.use_sqlite = False
+    settings.fetch_bios = settings.rector_lookup = False
+    settings.use_sber_projects = source == "sber"
+    settings.fetch_item_pages = settings.enable_playwright = True
+    settings.max_items_per_section = max(75, settings.max_items_per_section)
+    settings.max_item_documents = min(5, settings.max_item_documents)
+    settings.max_total_requests = min(20, settings.max_total_requests)
+    settings.timeout = min(10, settings.timeout)
+    settings.max_retries = min(2, settings.max_retries)
+    parser = UniversityParser(settings, client=HttpClient(settings, session=public_site_session()))
+    try:
+        projects, warnings = parser.project_catalog(card["website"], card["name"], sber=source == "sber")
+        repository.save_project_catalog(None if source == "sber" else card["id"], projects, warnings)
+        return repository.project_catalog(card["id"])
+    finally:
+        parser.close()
+
+
+def catalog_job(repository, card, source, key):
+    try:
+        refresh_catalog(repository, card, source)
+    except WorkflowError:
+        LOGGER.info("Card removed during catalogue refresh")
+    except Exception:
+        LOGGER.exception("Catalogue refresh failed")
+        repository.save_project_catalog(None if source == "sber" else card["id"], [],
+                                        ["Не удалось обновить каталог. Повторите позже."])
+    finally:
+        with _catalog_lock:
+            _catalog_jobs.discard(key)
+
+
+@router.post("/cards/{card_id}/projects/{source}", status_code=202)
+async def refresh_card_projects(card_id: str, source: Literal["university", "sber"], background: BackgroundTasks,
+                                repository=Depends(get_repository)):
+    card = await checked_async(lambda: repository.card(card_id))
+    key = "sber" if source == "sber" else card_id
+    with _catalog_lock:
+        if key not in _catalog_jobs:
+            _catalog_jobs.add(key)
+            background.add_task(catalog_job, repository, card, source, key)
+    return catalog_state(repository, card_id)
 
 
 @router.get("/cards/{card_id}/history")

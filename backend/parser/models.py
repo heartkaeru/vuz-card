@@ -137,6 +137,13 @@ class Project(BaseModel):
     name: str = ""
     type: str = "не определён"
     description: str = ""
+    direction: str | None = None
+    direction_inferred: bool = False
+    parent_project: str | None = None
+    status: str | None = None
+    period: str | None = None
+    duration: str | None = None
+    collected_at: datetime = Field(default_factory=utc_now)
     partners: list[str] = Field(default_factory=list)
     source_quote: Optional[str] = None
     start_date: Optional[str] = None
@@ -564,6 +571,7 @@ class UniversityData(BaseModel):
     leadership: list[Leadership] = Field(default_factory=list)
     contacts: list[Contact] = Field(default_factory=list)
     projects: list[Project] = Field(default_factory=list)
+    sber_projects: list[Project] = Field(default_factory=list)
     grants: list[Grant] = Field(default_factory=list)
     research: list[ResearchItem] = Field(default_factory=list)
     units: list[Unit] = Field(default_factory=list)
@@ -589,6 +597,7 @@ class UniversityData(BaseModel):
             "leadership": len(self.leadership),
             "contacts": len(self.contacts),
             "projects": len(self.projects),
+            "sber_projects": len(self.sber_projects),
             "grants": len(self.grants),
             "research": len(self.research),
             "units": len(self.units),

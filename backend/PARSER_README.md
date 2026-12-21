@@ -115,6 +115,38 @@ POST /api/v1/ai/cards/intake
 для остальных сайтов разделы ищутся автоматически по меню, ссылкам,
 `sitemap.xml` и ключевым словам.
 
+## Проверка проектов
+
+Пример запуска из `backend/` в PowerShell. Лимит 75 позволяет увидеть все
+подпроекты в проверенной выборке ВШЭ. По умолчанию парсер оставляет до
+30 записей на страницу списка.
+
+```powershell
+$env:PARSER_MAX_ITEMS = "75"
+python -m parser.main --profile hse --sections projects --playwright --no-aggregators --no-news-search --no-rector-lookup --no-bios --no-cache --max-item-docs 5
+```
+
+Файл `*_projects_<timestamp>.json` содержит списки `projects` и
+`sber_projects`, сводку заполненности `coverage`, новости `news_mentions`,
+предупреждения и ошибки. [Проверка источников и результаты](docs/PROJECT_AUDIT.md).
+
+* `projects` содержит проекты и подпроекты вуза. `parent_project` связывает
+  вложенную карточку с родительской. `direction_inferred=true` помечает
+  тематическую классификацию по тексту. `type` обозначает тип проекта.
+* `sber_projects` — отдельный каталог программ, площадок и курсов Сбера.
+  Позиция в нём не подтверждает сотрудничество с выбранным вузом. Каталог
+  собирается при выборе раздела `projects`. Его можно отключить через
+  `--no-sber-projects` или `PARSER_SBER_PROJECTS=0`. Серверный сборщик
+  официальных документов для LLM не подмешивает материалы каталога к фактам
+  вуза. Справочник предложений для переговоров в `llm/partnership.py`
+  по-прежнему проверяется вручную.
+* `status` и `period` заполняются при наличии подтверждения в карточке.
+  Годы хранятся без вымышленного дня и месяца. `start_date` и `end_date`
+  заполняются при точных датах. `duration` содержит длительность обучения.
+  `date` — дата публикации материала, `collected_at` — дата получения
+  исходной страницы. Для копии из кэша сохраняется исходное время загрузки.
+  В `url` записана ссылка на объект, в `source_url` и `source_urls` — источники.
+
 ## Агрегаторы, фото ректора и новости о Сбере
 
 - `curl_cffi` с TLS-отпечатком Chrome; при 403/Cloudflare и флаге
@@ -169,6 +201,7 @@ python -m parser.main --profile hse --no-aggregators --no-news-search
 data/output/<slug>/<slug>_card.json
 data/output/<slug>/<slug>_documents_<timestamp>.json
 data/output/<slug>/<slug>_llm_card_<timestamp>.json
+data/output/<slug>/<slug>_projects_<timestamp>.json
 data/output/<slug>/<slug>_changes_<timestamp>.json
 data/parser.sqlite3
 data/cache/pages.json

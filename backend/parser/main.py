@@ -16,7 +16,7 @@ import json
 import logging
 import re
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from urllib.parse import urlencode, urljoin
@@ -71,6 +71,8 @@ from .models import (
     utc_now,
 )
 from .news_search import NewsSearch
+from .projects import project_cards, project_coverage, project_fields, subprojects
+from .sber_projects import collect_sber_projects
 from .official_site import OfficialSiteDiscovery, resolve_official_site
 from .specialties import cooperation_directions, dedupe_specialties, parse_specialties
 from .stealth import StealthFetcher, looks_like_spa_shell
@@ -290,7 +292,7 @@ WINNERS_RE = re.compile(
     re.IGNORECASE,
 )
 PARTNERS_RE = re.compile(
-    r"партн[её]р[а-яё]*\s*[:\-–—]?\s*([^.;\n]{3,220})",
+    r"\b(?:партн[её]ры?(?:\s+проекта)?\s*[:\-–—]\s*|в\s+партн[её]рстве\s+с\s+)([^.;)\n]{3,220})",
     re.IGNORECASE,
 )
 HEAD_RE = re.compile(
@@ -1063,6 +1065,8 @@ class UniversityParser:
         self._contacts: list[Contact] = []
         self._contact_index: dict[tuple[str, str], Contact] = {}
         self._projects: list[Project] = []
+        self._sections = self.settings.sections
+        self._sber_projects: list[Project] = []
         self._grants: list[Grant] = []
         self._research: list[ResearchItem] = []
         self._partnerships: list[Partnership] = []
@@ -1179,6 +1183,7 @@ class UniversityParser:
             # руководство, контакты и специальности — с сайта, паспорт — из
             # агрегаторов. Набор разделов сайта задаётся настройкой.
             allowed_sections = tuple(self.settings.sections)
+        self._sections = tuple(allowed_sections)
         if not base_url:
             if self._cancelled():
                 self._warnings.append("Сбор остановлен пользователем.")
@@ -1187,6 +1192,7 @@ class UniversityParser:
             self._enrich_aggregators(base_url)
             self._enrich_rector_from_web()
             self._enrich_news_mentions()
+            self._collect_catalog(allowed_sections)
             card = self._build_card(base_url, name, profile_obj, None)
             if self._cache is not None:
                 self._cache.prune()
@@ -1203,7 +1209,9 @@ class UniversityParser:
         sections = list(profile_obj.sections) if profile_obj else []
         # Дополняем профиль и автопоиск разделами, которых нет в профиле:
         # гранты, партнёры, достижения, научная деятельность и т. д.
-        discovered = self._discover_sections(base_url, homepage_soup)
+        configured = {section.name for section in sections}
+        discovered = (self._discover_sections(base_url, homepage_soup)
+                      if set(allowed_sections) - configured else [])
         by_name = {section.name: section for section in sections}
         for section in discovered:
             by_name.setdefault(section.name, section)
@@ -1241,11 +1249,13 @@ class UniversityParser:
         if self._cancelled():
             self._warnings.append("Сбор остановлен пользователем.")
         else:
-            self._enrich_rector_from_web()
-            self._enrich_rectorate()
-            self._enrich_bios()
+            if "leadership" in allowed_sections:
+                self._enrich_rector_from_web()
+                self._enrich_rectorate()
+                self._enrich_bios()
             self._enrich_aggregators(base_url)
             self._enrich_news_mentions()
+            self._collect_catalog(allowed_sections)
         card = self._build_card(base_url, name, profile_obj, homepage_doc)
         if self._cache is not None:
             self._cache.prune()
@@ -1282,6 +1292,7 @@ class UniversityParser:
         self._contacts.clear()
         self._contact_index.clear()
         self._projects.clear()
+        self._sber_projects.clear()
         self._grants.clear()
         self._research.clear()
         self._partnerships.clear()
@@ -1553,6 +1564,7 @@ class UniversityParser:
     }
 
     def _parse_section(self, section: SectionSpec) -> None:
+        before = self._section_count(section.name)
         for page_url in self._section_page_urls(section):
             if self._cancelled():
                 return
@@ -1565,24 +1577,11 @@ class UniversityParser:
                 continue
             if section.name in self.LIST_SECTIONS:
                 doc, soup = self._expand_ajax_lists(page_url, doc, soup, section)
-            before = self._section_count(section.name)
             self._dispatch_section(section, doc, soup)
-            if (
-                section.name == "projects"
-                and self._section_count(section.name) == before
-                and section.alternatives
-            ):
-                # Страница оказалась не о проектах (например, услуги для
-                # партнёров): пробуем следующий найденный кандидат.
-                alternative = SectionSpec(
-                    name=section.name,
-                    url=section.alternatives[0],
-                    item_selectors=section.item_selectors,
-                    content_selectors=section.content_selectors,
-                    alternatives=section.alternatives[1:],
-                )
-                LOGGER.info("Проекты: %s пуст, пробую %s", section.url, alternative.url)
-                self._parse_section(alternative)
+        if section.name == "projects" and len(self._projects) == before and section.alternatives:
+            alternative = replace(section, url=section.alternatives[0], alternatives=section.alternatives[1:])
+            LOGGER.info("Проекты: нет данных с %s, пробую %s", section.url, alternative.url)
+            self._parse_section(alternative)
 
     def _section_count(self, name: str) -> int:
         return {
@@ -2573,32 +2572,76 @@ class UniversityParser:
     # ------------------------------------------------------------------
     # Проекты, новости, мероприятия
     # ------------------------------------------------------------------
+    def project_catalog(self, website: str, name: str, *, sber: bool):
+        """Collect one independent catalogue without ingesting it into the fact workflow."""
+        self._reset()
+        if sber:
+            self._collect_catalog(["projects"])
+            return self._sber_projects, self._warnings + self._errors
+        self.profile = self._resolve_profile(website, None)
+        sections = [s for s in self.profile.sections if s.name == "projects"] if self.profile else []
+        if not sections:
+            card = self.parse(url=website, name=name, allowed_sections=("projects",))
+            return card.projects, card.warnings + card.errors
+        self._base_url = self.profile.url
+        self._official_domain = utils.urlparse(self._base_url).hostname or ""
+        self._university_name = name
+        for section in sections:
+            self._parse_section(section)
+        return self._projects, self._warnings + self._errors
+
+    def _collect_catalog(self, sections: Sequence[str]) -> None:
+        if self.settings.use_sber_projects and "projects" in sections and not self._cancelled():
+            self._sber_projects = collect_sber_projects(
+                self._fetch_raw, self._warnings, max_items=self.settings.max_items_per_section,
+                max_details=self.settings.max_item_documents if self.settings.fetch_item_pages else 0,
+                cancelled=self._cancelled,
+            )
+
     def _parse_projects(
         self, doc: SourceDocument, soup: BeautifulSoup, section: SectionSpec
     ) -> None:
-        items = self._extract_items(doc, soup, section)
+        if not doc.text and not soup.select_one(".project-card, .pk-slide, table, details"):
+            return
+        if section.attribution_pattern and not re.search(section.attribution_pattern, doc.text, re.I):
+            self._warnings.append(f"Участие вуза в перечисленных программах не подтверждено ({doc.url})")
+            return
+        cards = list(project_cards(soup, doc.url))
+        items = cards or self._extract_items(doc, soup, section)
         if section.require_keywords:
             items = [
                 item
                 for item in items
                 if _has_keyword(f"{item['title']} {item['description']}", PROJECT_TYPE_KEYWORDS)
             ]
-        if len(items) < 2:
+        if not cards and len(items) < 2 and not section.require_keywords:
             # Страница-перечень: «заголовок проекта → руководитель, описание,
             # ссылка „О проекте“» (у УрФУ — «Прорывные научные проекты»).
             headed = self._items_from_headings(doc)
             if len(headed) > len(items):
                 items = headed
-        items = self._enrich_items_with_pages(items, "projects")
+        if section.attribution_pattern:
+            items = [item for item in items if re.search(
+                section.attribution_pattern, item["title"] + " " + item["description"], re.I)]
+        items = self._enrich_items_with_pages(items[:self.settings.max_items_per_section], "projects", doc.url)
         for item in items:
             self._projects.append(self._project_from_item(item, doc))
-        if not items:
+        children = []
+        for item in items:
+            detail, page = self._page_cache.get((canonical_url(item["url"]), "projects"), (None, None))
+            if detail and page and item.get("detail_url"):
+                children.extend(self._project_from_item(child, detail)
+                                for child in subprojects(page, item["title"], detail.url))
+        # When space is limited, keep the parent projects and the most documented children.
+        children.sort(key=lambda project: (bool(project.period), bool(project.status)), reverse=True)
+        self._projects.extend(children[:max(0, self.settings.max_items_per_section - len(items))])
+        if not items and not section.attribution_pattern:
             for item in self._items_from_blocks(doc, PROJECT_TYPE_KEYWORDS):
                 self._projects.append(
                     self._project_from_item(item, doc, default_type="НИР")
                 )
         self._projects = self._dedupe_projects(self._projects)
-        LOGGER.info("Проекты: +%s (всего %s)", len(items), len(self._projects))
+        LOGGER.info("Проекты: всего %s, найдено подпроектов %s", len(self._projects), len(children))
 
     def _parse_news(
         self, doc: SourceDocument, soup: BeautifulSoup, section: SectionSpec
@@ -2758,14 +2801,6 @@ class UniversityParser:
         default_type: str = "не определён",
     ) -> Project:
         text = f"{item['title']} {item['description']}"
-        dates = re.findall(
-            r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b|"
-            r"\b\d{1,2}\s+[а-яё]+\s+\d{4}\s*(?:г\.?)?",
-            item["description"],
-            flags=re.IGNORECASE,
-        )
-        parsed_dates = [parse_date(value) for value in dates]
-        parsed_dates = [value for value in parsed_dates if value]
         partners = []
         partner_match = PARTNERS_RE.search(item["description"])
         if partner_match:
@@ -2776,18 +2811,19 @@ class UniversityParser:
             ]
         return Project(
             title=item["title"],
-            type=_classify(text, PROJECT_TYPE_KEYWORDS, default_type),
+            parent_project=item.get("parent_project"),
+            type=item.get("type") or _classify(text, PROJECT_TYPE_KEYWORDS, default_type),
             description=item["description"],
             partners=partners,
             source_quote=truncate_text(
                 item["description"] or item["title"], 300
             ),
-            start_date=parsed_dates[0] if parsed_dates else (item["date"] or None),
-            end_date=parsed_dates[1] if len(parsed_dates) > 1 else None,
+            **project_fields(item),
+            collected_at=item.get("collected_at") or doc.retrieved_at,
             date=item["date"] or None,
             url=item["url"],
-            source_url=doc.url,
-            source_urls=dedupe_preserve([item["url"], doc.url]),
+            source_url=item.get("detail_url") or doc.url,
+            source_urls=dedupe_preserve([item.get("detail_url", ""), item["url"], doc.url]),
         )
 
     def _grant_from_item(
@@ -2888,7 +2924,7 @@ class UniversityParser:
             if not item_url or not is_same_domain(item_url, self._base_url or item_url):
                 enriched.append(item)
                 continue
-            if item_url.rstrip("/") == (self._base_url or "").rstrip("/"):
+            if item_url.rstrip("/") in {(self._base_url or "").rstrip("/"), page_url.rstrip("/")}:
                 enriched.append(item)
                 continue
             if is_event_section and page_url and not _is_detail_url(item_url, page_url):
@@ -2901,6 +2937,12 @@ class UniversityParser:
             if doc is None:
                 enriched.append(item)
                 continue
+            item["detail_url"] = doc.url
+            item["collected_at"] = doc.retrieved_at.isoformat()
+            if section_name == "projects":
+                item["details"] = item.get("details") or item["description"]
+                if detail_soup and not detail_soup.find(id=re.compile(r"^(?:sub)?project\d+$")):
+                    item["details"] += "\n" + doc.text[:2500]
             if section_name == "events" and not item.get("date"):
                 # Event dates are distinct from article publication dates.
                 # Read the event's startDate from its structured markup.
@@ -2920,7 +2962,9 @@ class UniversityParser:
                         )
                 except ValueError:
                     pass
-            if len(item.get("description", "")) < 200 and len(doc.text) > 200:
+            if section_name == "projects" and len(item["description"]) < 40 and len(doc.text) > 40:
+                item["description"] = truncate_text(" ".join(doc.text.split()), 600)
+            elif section_name != "projects" and len(item.get("description", "")) < 200 and len(doc.text) > 200:
                 item["description"] = truncate_text(doc.text, 700)
             enriched.append(item)
         return enriched
@@ -3054,7 +3098,7 @@ class UniversityParser:
             url_key = item.get("url", "").split("#")[0]
             if not key or key in seen:
                 continue
-            if url_key and url_key in seen:
+            if url_key and url_key in seen and url_key != doc.url:
                 continue
             seen.add(key)
             if url_key:
@@ -3298,31 +3342,26 @@ class UniversityParser:
                 (
                     existing
                     for existing in result
-                    if cls._similar_title(key, _title_key(existing.title))
+                    if existing.parent_project == project.parent_project
+                    and cls._similar_title(key, _title_key(existing.title))
                 ),
                 None,
             )
             if duplicate is None:
                 result.append(project)
                 continue
-            # Оставляем более полную версию и объединяем источники.
-            if len(project.description) > len(duplicate.description):
-                project.partners = dedupe_preserve(
-                    [*project.partners, *duplicate.partners]
-                )
-                project.source_urls = dedupe_preserve(
-                    [*project.source_urls, *duplicate.source_urls]
-                )
-                result[result.index(duplicate)] = project
-            else:
-                duplicate.partners = dedupe_preserve(
-                    [*duplicate.partners, *project.partners]
-                )
-                duplicate.source_urls = dedupe_preserve(
-                    [*duplicate.source_urls, *project.source_urls]
-                )
+            best, other = sorted((duplicate, project), key=lambda p: len(p.description), reverse=True)
+            best.partners = dedupe_preserve([*best.partners, *other.partners])
+            best.source_urls = dedupe_preserve([*best.source_urls, *other.source_urls])
+            if not best.direction or (best.direction_inferred and other.direction and not other.direction_inferred):
+                best.direction, best.direction_inferred = other.direction, other.direction_inferred
+            if not best.period:
+                best.period, best.start_date, best.end_date = other.period, other.start_date, other.end_date
+            best.status = best.status or other.status
+            best.date = best.date or other.date
+            result[result.index(duplicate)] = best
         result.sort(key=lambda item: (item.date or "", item.title), reverse=True)
-        return result[:40]
+        return result
 
     @classmethod
     def _dedupe_events(cls, events: Iterable[Event]) -> list[Event]:
@@ -4041,7 +4080,7 @@ class UniversityParser:
             phone=org_phone or None,
         )
 
-        if not self._leadership and base_url:
+        if not self._leadership and base_url and "leadership" in self._sections:
             self._warnings.append(
                 "Руководство не найдено. Проверьте /sveden/struct/ или селекторы "
                 "в config.py; возможно, контент рендерится JavaScript."
@@ -4052,7 +4091,7 @@ class UniversityParser:
         leadership = self._key_leadership()
         contacts = self._key_contacts(leadership)
         specialties = self._specialties or (self._passport.specialties if self._passport else [])
-        if not specialties:
+        if not specialties and "programs" in self._sections:
             self._warnings.append(
                 "Специальности не найдены ни в разделе «Образование» сайта, ни в агрегаторах"
             )
@@ -4069,6 +4108,7 @@ class UniversityParser:
             specialties=specialties,
             cooperation_directions=directions,
             projects=self._projects,
+            sber_projects=self._sber_projects,
             grants=sorted(
                 self._grants,
                 key=lambda item: (item.start_date or "", item.name),
@@ -4425,6 +4465,11 @@ def save_results(
                 "projects": [
                     "name",
                     "description",
+                    "direction",
+                    "status",
+                    "period",
+                    "duration",
+                    "collected_at",
                     "partners",
                     "start_date",
                     "end_date",
@@ -4459,6 +4504,13 @@ def save_results(
         "documents": documents_path,
         "llm_card": llm_card_path,
     }
+    paths["projects"] = directory / f"{slug}_projects_{timestamp}.json"
+    utils.atomic_write_json(paths["projects"], {
+        "university": university_name, "collected_at": card.last_updated.isoformat(),
+        "coverage": {"projects": project_coverage(card.projects),
+                     "sber_projects": project_coverage(card.sber_projects)},
+        **card.model_dump(mode="json", include={"projects", "sber_projects", "news_mentions", "warnings", "errors"}),
+    })
     if change_report is not None:
         utils.atomic_write_json(changes_path, change_report.model_dump(mode="json"))
         paths["changes"] = changes_path
@@ -4588,6 +4640,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Обойти все найденные разделы сайта (гранты, мероприятия, достижения и т. д.).",
     )
     parser.add_argument(
+        "--no-sber-projects", action="store_true", help="Не загружать отдельный каталог проектов Сбера.",
+    )
+    parser.add_argument(
         "--no-news-search",
         action="store_true",
         help="Не искать новости о сотрудничестве со Сбером.",
@@ -4680,6 +4735,8 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         settings.sections = ALL_SECTIONS
     if args.no_news_search:
         settings.use_news_search = False
+    if args.no_sber_projects:
+        settings.use_sber_projects = False
     if args.no_rector_lookup:
         settings.rector_lookup = False
     if args.search_engine:
