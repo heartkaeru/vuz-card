@@ -10,9 +10,9 @@
 
 ## Запуск
 
-Дополнение Демо 1: официальные текстовые PDF можно передать через `pdf_sources`
-серверного сценария. Номера выбранных страниц и хеш файла сохраняются вместе с
-цитатами; PDF/сканы не превращаются в HTML. Подробнее —
+В `pdf_sources` серверного сценария можно передать официальные PDF со слоем
+текста, сканы и смешанные документы. Номера выбранных страниц и хеш файла
+сохраняются вместе с цитатами. Подробнее —
 [`DOSSIER_PIPELINE.md`](docs/llm/DOSSIER_PIPELINE.md#pdf-и-предпросмотр).
 
 Из каталога `backend/`:
@@ -146,6 +146,35 @@ python -m parser.main --profile hse --sections projects --playwright --no-aggreg
   `date` — дата публикации материала, `collected_at` — дата получения
   исходной страницы. Для копии из кэша сохраняется исходное время загрузки.
   В `url` записана ссылка на объект, в `source_url` и `source_urls` — источники.
+
+## OCR для PDF
+
+Для установки Python-зависимостей выполните `python -m pip install -r requirements.txt`
+в каталоге `backend/`. Dockerfile также устанавливает русскую и английскую
+модели Tesseract. Локально поместите файлы `rus.traineddata` и
+`eng.traineddata` в папку `tessdata` своего виртуального окружения или укажите
+путь к папке моделей в `TESSDATA_PREFIX`. Пример для активированного окружения
+в PowerShell приведён ниже.
+
+```powershell
+$dir = Join-Path $env:VIRTUAL_ENV 'tessdata'
+New-Item -ItemType Directory -Force $dir | Out-Null
+foreach ($lang in 'rus','eng') {
+    Invoke-WebRequest "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$lang.traineddata" -OutFile (Join-Path $dir "$lang.traineddata")
+}
+```
+
+По умолчанию `PARSER_OCR_LANG=rus+eng`. Для отключения распознавания задайте
+`PARSER_OCR=0`. Парсер сначала читает текстовый слой. Страницы без текста
+или только с номером обрабатываются локально через PDFium и Tesseract
+в отдельном процессе. Действуют лимиты в 20 попыток на PDF, 20 секунд на
+страницу и 120 секунд на проход OCR. Автоподбор страниц отчёта использует
+тот же результат распознавания. Для длинного скана укажите нужные страницы
+через `pdf_sources[].pages` с нумерацией от единицы.
+
+В `metadata` доступны `pdf_ocr_pages`, `pdf_pages_without_text` и
+`pdf_ocr_errors`. Каждый фрагмент PDF сохраняет `page_number` и смещения
+в тексте документа. Проверьте числа, ФИО и таблицы по исходному PDF.
 
 ## Агрегаторы, фото ректора и новости о Сбере
 

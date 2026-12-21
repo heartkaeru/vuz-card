@@ -12,6 +12,7 @@ WORKDIR /app
 # команда `playwright install`, и --with-deps не успевает его поставить.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 \
+        tesseract-ocr-rus tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements*.txt /app/backend/

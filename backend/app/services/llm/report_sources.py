@@ -6,7 +6,7 @@ import re
 from urllib.parse import urlsplit
 
 from pypdf import PdfReader
-from parser.pdf_source import PDFSourceError, pdf_document
+from parser.pdf_source import PDFSourceError, PageOCR, pdf_document
 from parser.utils import is_same_domain
 
 from .models import FactField, MetricContext
@@ -90,11 +90,12 @@ def official_report_document(client, url, website, *, max_chars, max_bytes):
         if len(reader.pages) > 300:
             raise PDFSourceError("pdf_page_limit_exceeded")
         texts = {}
+        ocr = PageOCR(content)
         for number, page in enumerate(reader.pages, 1):
             stream = page.get_contents()
             if stream is not None and len(stream.get_data()) > 5_000_000:
                 continue
-            texts[number] = page.extract_text() or ""
+            texts[number] = ocr.read(number, page, page.extract_text() or "")
     except PDFSourceError:
         raise
     except Exception as exc:
@@ -103,6 +104,8 @@ def official_report_document(client, url, website, *, max_chars, max_bytes):
     # Interleave the topics, keeping the title/identity and strongest metrics.
     ordered = list(dict.fromkeys(groups["identity"] + groups["metrics"] + groups["profile"] + groups["projects"]))
     if not ordered:
+        if ocr.errors:
+            raise PDFSourceError(next(iter(ocr.errors.values())))
         raise PDFSourceError("pdf_text_not_found_ocr_required")
     selected = []
     estimated_chars = 0
@@ -114,7 +117,7 @@ def official_report_document(client, url, website, *, max_chars, max_bytes):
     while selected:
         try:
             document = pdf_document(content, url=response.final_url or url, pages=selected,
-                                    max_chars=max_chars, max_bytes=max_bytes)
+                                    max_chars=max_chars, max_bytes=max_bytes, ocr=ocr)
             document.metadata["report_page_groups"] = json.dumps(
                 {kind: [number for number in pages if number in selected] for kind, pages in groups.items()},
                 ensure_ascii=False)

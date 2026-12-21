@@ -745,6 +745,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .research-action-stack .button { width: 100%; min-height: 42px; justify-content: center; text-align: center; }
 .research-settings, .research-tools { border: 1px solid #e1e9e5; border-radius: 12px; color: #475a4d; }
 .research-settings { margin-top: 14px; }
+.research-settings > :is(p, h3, section, article, .research-controls) { margin: 12px 14px; font-size: 14px; overflow-wrap: anywhere; }
+.research-settings section details { border-top: 1px solid #e1e9e5; padding: 9px 0; }
+.research-settings section summary { cursor: pointer; font-weight: 600; }
+.research-settings :is(section, article) a { color: var(--green-dark); text-decoration: underline; }
 .research-settings > summary, .research-tools > summary { padding: 12px 14px; cursor: pointer; color: #42634e; font-size: 12px; font-weight: 600; }
 .research-settings[open] > summary, .research-tools[open] > summary { border-bottom: 1px solid #e8efea; }
 .research-settings .research-meeting { margin: 0; border: 0; border-radius: 0 0 12px 12px; }

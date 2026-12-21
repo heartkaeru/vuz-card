@@ -202,7 +202,11 @@ def get_collector():
                 if document.metadata.get("partial_pdf") == "true":
                     result.warnings.append(f"PDF: обработаны страницы {document.metadata['pdf_selected_pages']} из {document.metadata['pdf_page_count']}; полный отчёт не обработан.")
                 if document.metadata.get("pdf_pages_without_text"):
-                    result.warnings.append("pdf_pages_without_text_ocr_required")
+                    result.warnings.append(f"PDF без текста на страницах {document.metadata['pdf_pages_without_text']}")
+                if document.metadata.get("pdf_ocr_pages"):
+                    result.warnings.append(f"Проверьте распознанный текст PDF на страницах {document.metadata['pdf_ocr_pages']}")
+                if document.metadata.get("pdf_ocr_errors"):
+                    result.warnings.append(f"Ошибки OCR по страницам {document.metadata['pdf_ocr_errors']}")
             for document in reversed(reference_documents):
                 previous = existing.get(document.url)
                 if previous:
@@ -660,6 +664,37 @@ async def get_card(card_id: str, repository=Depends(get_repository)):
             "approved_facts": effective_facts(run) if run else []}
 
 
+def collected_materials(snapshot):
+    """Show the exact text used by extraction, even if the online PDF has changed."""
+    reports = []
+    for doc in snapshot.get("documents", []):
+        if not doc.get("file_sha256") or not doc.get("url", "").startswith(("https://", "http://")):
+            continue
+        meta = doc.get("metadata") or {}
+        ocr = set(meta.get("pdf_ocr_pages", "").split(","))
+        spans = {}
+        for fragment in doc.get("fragments", []):
+            page = fragment.get("page_number")
+            if page:
+                start, end = spans.get(page, (fragment["start"], fragment["end"]))
+                spans[page] = min(start, fragment["start"]), max(end, fragment["end"])
+        reports.append({
+            "url": doc["url"], "collected_at": doc.get("retrieved_at"),
+            "page_count": meta.get("pdf_page_count"), "selected": meta.get("pdf_selected_pages"),
+            "blank": meta.get("pdf_pages_without_text"), "errors": meta.get("pdf_ocr_errors"),
+            "pages": [{"number": page, "ocr": str(page) in ocr, "text": doc["text"][start:end]}
+                      for page, (start, end) in sorted(spans.items())],
+        })
+    news = [item for item in snapshot.get("news_mentions", [])
+            if item.get("url", "").startswith(("https://", "http://"))]
+    return {"pdf": reports, "news": news}
+
+
+@router.get("/runs/{run_id}/sources")
+def run_sources(run_id: str, repository=Depends(get_repository)):
+    return collected_materials(checked(lambda: repository.source_card(run_id)))
+
+
 _catalog_jobs: set[str] = set()
 _catalog_lock = threading.Lock()
 
@@ -953,11 +988,16 @@ async def refresh(card_id: str, payload: RefreshRequest, background: BackgroundT
     for source_url in [payload.leadership_url, payload.biography_url, *payload.institution_urls, *[source.url for source in payload.pdf_sources]]:
         if source_url is None:
             continue
+        try:
+            public_url(str(source_url))
+        except ValueError:
+            raise HTTPException(422, "public_website_required") from None
         host = (urlsplit(card["website"]).hostname or "").removeprefix("www.")
         source_host = (source_url.host or "").removeprefix("www.")
         if source_host != host and not source_host.endswith("." + host):
             raise HTTPException(422, "leadership_source_must_belong_to_official_domain")
-    source_options = {"biography_url": str(payload.biography_url) if payload.biography_url else None,
+    source_options = {"public_site_only": True,
+                      "biography_url": str(payload.biography_url) if payload.biography_url else None,
                       "institution_urls": [str(url) for url in payload.institution_urls],
                       "pdf_sources": [source.model_dump(mode="json") for source in payload.pdf_sources],
                       "include_institution": payload.include_institution or bool(payload.institution_urls or payload.pdf_sources)}

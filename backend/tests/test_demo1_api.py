@@ -80,6 +80,24 @@ def collected(client):
     return card, run
 
 
+def test_sources_preview_preserves_pages_dates_and_filters_links(api_client, monkeypatch):
+    client, repository, _ = api_client
+    _, run = collected(client)
+    path = "/api/v1/ai/runs/" + run["run_id"] + "/sources"
+    assert client.get(path).status_code == 200
+    snapshot = {"documents": [{"url": "https://university.example/report.pdf", "file_sha256": "digest",
+                "text": "First\n\nSecond page", "metadata": {"pdf_ocr_pages": "5", "pdf_selected_pages": "1,5"},
+                "fragments": [{"page_number": 1, "start": 0, "end": 5}, {"page_number": 5, "start": 7, "end": 13},
+                              {"page_number": 5, "start": 14, "end": 18}]}],
+                "news_mentions": [{"title": "News", "date": "2026-07-07", "collected_at": "2026-12-20",
+                                   "url": "https://university.example/news/"}, {"url": "javascript:void(0)"}]}
+    monkeypatch.setattr(repository, "source_card", lambda run_id: snapshot)
+    data = client.get(path).json()
+    assert data["pdf"][0]["pages"] == [{"number": 1, "text": "First", "ocr": False},
+                                       {"number": 5, "text": "Second page", "ocr": True}]
+    assert data["news"] == snapshot["news_mentions"][:1]
+
+
 def test_separate_project_catalogues(api_client, monkeypatch):
     from parser.models import Project
     from parser.main import UniversityParser
