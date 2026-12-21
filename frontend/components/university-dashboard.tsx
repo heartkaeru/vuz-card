@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ResearchPanel, type ResearchHandle } from "@/components/research-panel";
 import { CardEditHistory } from "@/components/card-edit-history";
+import { ProjectCatalog } from "@/components/project-catalog";
 import { PptxPreview } from "@/components/pptx-preview";
 import { api, post, errorText, downloadFile, type ApiCard, type CardIntake, type Fact, type PptxPreviewData, type ResearchRun, type SavedMaterial } from "@/lib/api";
 import { AgentChat } from "@/components/agent-chat";
@@ -482,7 +483,7 @@ export default function UniversityDashboard() {
               {section === "review" ? <div className="review-outlet" ref={setReviewOutlet} /> : <>
               {section === "about" && <AboutSection university={selectedUniversity} run={selectedRun} onAdd={() => openChat("card")} />}
               {section === "contacts" && <ContactsSection university={selectedUniversity} run={selectedRun} />}
-              {section === "projects" && <ProjectsSection university={selectedUniversity} run={selectedRun} />}
+              {section === "projects" && <ProjectCatalog key={selectedUniversity.id} cardId={selectedUniversity.backendId ?? selectedUniversity.id} run={selectedRun} />}
               {section === "events" && <EventsSection university={selectedUniversity} run={selectedRun} />}
               {section === "history" && selectedUniversity.backendId && <CardEditHistory cardId={selectedUniversity.backendId} />}
               </>}
@@ -808,15 +809,6 @@ function ContextEntityList({ kind, run, empty, title }: { kind: "project" | "eve
         </article>)}
       </div> : <div className="empty-list"><span className="empty-list__line" /><p>{empty}</p><span className="empty-list__line empty-list__line--short" /></div>}
     </section>
-  );
-}
-
-function ProjectsSection({ university, run }: { university: University; run: ResearchRun | null }) {
-  return (
-    <div className="projects-grid">
-      <ContextEntityList kind="project" run={run} title={`Проекты в ${university.name}`} empty="Проверенных проектов пока нет." />
-      <InfoListCard title="Возможности для сотрудничества" icon="overview" items={[]} empty="Подтверждённые точки соприкосновения появятся после анализа данных." />
-    </div>
   );
 }
 

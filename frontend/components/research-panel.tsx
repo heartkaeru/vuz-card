@@ -7,6 +7,7 @@ import { Icon } from "@/components/icon";
 import { PptxPreview } from "@/components/pptx-preview";
 import { type University } from "@/data/universities";
 import { ResearchChanges } from "@/components/research-changes";
+import { CollectionSources } from "@/components/collection-sources";
 import { buildPersonAliases, personIdentityKey } from "@/lib/person-identity";
 
 export type ResearchHandle = { generate: () => Promise<CardActionResult>; refresh: () => Promise<CardActionResult>; openReportOptions: () => void; showRecheck: () => void };
@@ -362,9 +363,21 @@ export const ResearchPanel = forwardRef<ResearchHandle, Props>(function Research
   }
 
   async function refresh(): Promise<CardActionResult> {
-    setSaving(true); setError(""); setMaterial(null);
+    setSaving(true); setError("");
     try {
+      if (pdfPages.trim() && !pdfUrl.trim()) throw new Error("Для выбора страниц нужна ссылка на PDF.");
       const pages = pdfUrl.trim() ? parsePdfPages(pdfPages) : null;
+      if (pdfUrl.trim()) {
+        let targetUrl: URL;
+        try { targetUrl = new URL(pdfUrl.trim()); }
+        catch { throw new Error("Укажите полную ссылку на PDF с официального сайта."); }
+        const host = new URL(website).hostname.replace(/^www\./, "");
+        const pdfHost = targetUrl.hostname.replace(/^www\./, "");
+        if (!["https:", "http:"].includes(targetUrl.protocol) || targetUrl.username || targetUrl.password ||
+            (host !== pdfHost && !pdfHost.endsWith("." + host))) {
+          throw new Error("Укажите PDF с официального сайта учреждения.");
+        }
+      }
       let target = card;
       if (!target) {
         target = await post<ApiCard>("/cards", { name: university.name, city: university.city, website });
@@ -378,7 +391,7 @@ export const ResearchPanel = forwardRef<ResearchHandle, Props>(function Research
         include_institution: includeInstitution,
         pdf_sources: pdfUrl.trim() ? [{url: pdfUrl.trim(), pages}] : [],
       });
-      setRun(null); onRunChange(null); setJob(next); showCandidates();
+      setMaterial(null); setRun(null); onRunChange(null); setJob(next); showCandidates();
       return { message: "Задание сбора создано. Состояние и результаты появятся в карточке руководства.", queued: true };
     } catch (failure) { const message = errorText(failure); setError(message); return { message }; }
     finally { setSaving(false); }
@@ -619,6 +632,17 @@ export const ResearchPanel = forwardRef<ResearchHandle, Props>(function Research
     {suggestWebsite && <p className="research-website-hint" role="status">{!website.trim()
       ? "Официальный сайт не указан. Если автоматический поиск не нашёл адрес, укажите ссылку при создании карточки."
       : "По доступным страницам не удалось найти достаточно сведений. Если указан неофициальный адрес, при создании карточки укажите официальный сайт — так поиск сможет найти больше информации."}</p>}
+    {run && <CollectionSources key={run.run_id} runId={run.run_id} />}
+    <details className="research-settings">
+      <summary>Выбрать PDF для следующего сбора{pdfUrl.trim() ? " · указан файл" : ""}</summary>
+      <p>Оставьте ссылку пустой для автоматического поиска отчёта. При ручном выборе без номеров обрабатываются первые 20 страниц. Сбор запускается кнопкой «Обновить сведения».</p>
+      <div className="research-controls">
+        <label>Ссылка на PDF с сайта вуза<input type="url" value={pdfUrl} disabled={Boolean(busy)} placeholder="https://university.ru/report.pdf"
+          onChange={e => setPdfUrl(e.target.value)} /></label>
+        <label>Страницы PDF<input value={pdfPages} disabled={Boolean(busy)} placeholder="1, 3-5, 18"
+          onChange={e => setPdfPages(e.target.value)} /></label>
+      </div>
+    </details>
     <details className="research-settings">
       <summary>Настроить материал и встречу</summary>
       <fieldset className="research-meeting" disabled={Boolean(busy)}>
@@ -679,7 +703,7 @@ export const ResearchPanel = forwardRef<ResearchHandle, Props>(function Research
         {issueCounts.size > 0 && <ul>{[...issueCounts].map(([code, count]) => <li key={code}>{issueMessage(code)} Кандидатов: {count}.</li>)}</ul>}
         {stageErrors.length > 0 && <ul>{[...new Set(stageErrors)].map((code) => <li key={code}>{errorText(new Error(code.replace(/^0\.[23]:/, "")))}</li>)}</ul>}
         {run.parser_errors.length > 0 && <><p>Не удалось получить часть источников: {run.parser_errors.length}.</p><ul>{run.parser_errors.filter((code) => code.startsWith("pdf_") || code.includes("pdf_")).map((code, index) => <li key={index}>{errorText(new Error(code))}</li>)}</ul></>}
-        {run.parser_warnings?.some((warning) => warning.startsWith("PDF:")) && <ul>{run.parser_warnings.filter((warning) => warning.startsWith("PDF:")).map((warning, index) => <li key={index}>{warning}</li>)}</ul>}
+        {!!run.parser_warnings?.length && <ul>{run.parser_warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>}
         {(run.parser_warnings?.length ?? 0) > 0 && <p>Парсер сообщил об ограничениях: {run.parser_warnings.length}. Проверьте, все ли нужные страницы обработаны.</p>}
         {gaps.length > 0 && <><p>Пропуски, отмеченные моделью (не доказывают отсутствие сведений):</p><ul>{gaps.map((gap) => <li key={gap}>{gap}</li>)}</ul></>}
       </details>}

@@ -1,7 +1,7 @@
 """HTTP-загрузка агрегаторов, поисковиков и резервная загрузка страниц.
 
 Основной транспорт — ``curl_cffi`` с TLS/HTTP-отпечатком Chrome. Если сайт
-отдаёт 403/Cloudflare/капчу или пустую SPA-оболочку и разрешён Playwright,
+отдаёт пустую SPA-оболочку и разрешён Playwright,
 используется браузерный рендеринг. Загрузчик соблюдает паузу между запросами
 к одному хосту, ограничивает размер ответа и в режиме ``public_only`` не
 обращается к адресам внутренней сети.
@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 from logging_config import describe_error
+from .utils import _parse_retry_after, looks_like_block_page
 
 LOGGER = logging.getLogger(__name__)
 
@@ -103,9 +104,7 @@ def needs_js_challenge(status: int, text: str, headers: dict | None = None) -> b
     """Ответ — JS-проверка антибота, которую проходит только браузер."""
 
     sample = (text or "")[:200_000].lower()
-    if any(marker in sample for marker in CAPTCHA_MARKERS) and not any(
-        marker in sample for marker in JS_CHALLENGE_MARKERS
-    ):
+    if status in {401, 403, 429} or any(marker in sample for marker in CAPTCHA_MARKERS):
         return False  # капча: браузер не поможет
     server = " ".join(str(value) for value in (headers or {}).values()).lower()
     if status in {403, 503} and any(name in server for name in CHALLENGE_SERVERS):
@@ -324,6 +323,7 @@ class StealthFetcher:
         self.max_bytes = max_bytes
         self._session = None
         self._last_request: dict[str, float] = {}
+        self._blocked_until: dict[str, float] = {}
         self._lock = threading.Lock()
         self._browser = None
 
@@ -354,7 +354,7 @@ class StealthFetcher:
 
     @staticmethod
     def looks_blocked(status_code: int, text: str) -> bool:
-        if status_code in {403, 429, 503}:
+        if looks_like_block_page(text, status_code):
             return True
         visible = visible_text((text or "")[:200_000])
         # Заглушки антибота короткие. На обычных страницах слова «captcha»
@@ -366,6 +366,9 @@ class StealthFetcher:
 
     def get(self, url: str, timeout: float | None = None) -> StealthResponse:
         timeout = timeout or self.timeout
+        host = (urlsplit(url).hostname or "").lower()
+        if self._blocked_until.get(host, 0) > time.monotonic():
+            return StealthResponse(url, 429, "", error="host_cooldown")
         if self.public_only:
             try:
                 ensure_public_url(url)
@@ -402,15 +405,21 @@ class StealthFetcher:
                 return self._playwright_get(url, timeout, error=str(exc))
             return StealthResponse(url, 0, "", error=str(exc))
 
+        challenge = needs_js_challenge(status, text, dict(response.headers))
+        retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+        if (status == 429 or (status == 503 and retry_after is not None)
+                or (not challenge and self.looks_blocked(200, text))):
+            self._blocked_until[host] = time.monotonic() + (retry_after if retry_after is not None else 1800)
+            return StealthResponse(url, status, text, content_type, final_url=final_url)
         if not (self.enable_playwright and browser_allowed_for(url)):
             return StealthResponse(url, status, text, content_type, final_url=final_url)
 
-        if needs_js_challenge(status, text, dict(response.headers)):
+        if challenge:
             LOGGER.info("%s: JS-проверка антибота, открываю в браузере", url)
             rendered = self._playwright_get(url, timeout)
             if rendered.ok and not self.looks_blocked(rendered.status_code, rendered.text):
                 return rendered
-        elif status < 400 and looks_like_spa_shell(text, content_type):
+        elif status < 400 and not self.looks_blocked(status, text) and looks_like_spa_shell(text, content_type):
             # SPA-сайты (например, МГУ на SvelteKit) отдают пустую оболочку:
             # весь контент дорисовывается в браузере.
             LOGGER.info("%s: пустая HTML-оболочка SPA, рендерю в браузере", url)

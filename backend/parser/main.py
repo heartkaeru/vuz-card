@@ -16,7 +16,7 @@ import json
 import logging
 import re
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from urllib.parse import urlencode, urljoin
@@ -70,7 +70,9 @@ from .models import (
     UniversityInfo,
     utc_now,
 )
-from .news_search import NewsSearch
+from .news_search import COOPERATION_RE, SBER_RE, NewsSearch
+from .projects import project_cards, project_coverage, project_fields, subprojects
+from .sber_projects import collect_sber_projects
 from .official_site import OfficialSiteDiscovery, resolve_official_site
 from .specialties import cooperation_directions, dedupe_specialties, parse_specialties
 from .stealth import StealthFetcher, looks_like_spa_shell
@@ -256,7 +258,6 @@ def _is_detail_url(url: str, page_url: str) -> bool:
     )
 
 
-SBER_RE = re.compile(r"(?<![а-яёa-z])(?:сбер|sber)", re.IGNORECASE)
 PROJECT_TITLE_RE = re.compile(
     r"(?<![а-яё])(?:проект|грант|мегагрант|нир(?![а-яё])|ниокр|лаборатори|приоритет[- ]2030|передов[а-яё]+\s+инженерн|пиш(?![а-яё])|центр\s+компетенц|консорциум|стартап|научн[а-яё]+\s+центр|соглашени)",
     re.IGNORECASE,
@@ -290,7 +291,7 @@ WINNERS_RE = re.compile(
     re.IGNORECASE,
 )
 PARTNERS_RE = re.compile(
-    r"партн[её]р[а-яё]*\s*[:\-–—]?\s*([^.;\n]{3,220})",
+    r"\b(?:партн[её]ры?(?:\s+проекта)?\s*[:\-–—]\s*|в\s+партн[её]рстве\s+с\s+)([^.;)\n]{3,220})",
     re.IGNORECASE,
 )
 HEAD_RE = re.compile(
@@ -1056,13 +1057,15 @@ class UniversityParser:
         self._page_cache: dict[tuple[str, str], tuple[SourceDocument, BeautifulSoup]] = {}
         self._failed_urls: set[str] = set()
         self._timed_out_urls: set[str] = set()
+        self._broken_hosts: set[str] = set()
         self._documents: dict[tuple[str, str], SourceDocument] = {}
         self._leadership: list[Leadership] = []
         self._rector_profile_url: str = ""
-        self._broken_hosts: set[str] = set()
         self._contacts: list[Contact] = []
         self._contact_index: dict[tuple[str, str], Contact] = {}
         self._projects: list[Project] = []
+        self._sections = self.settings.sections
+        self._sber_projects: list[Project] = []
         self._grants: list[Grant] = []
         self._research: list[ResearchItem] = []
         self._partnerships: list[Partnership] = []
@@ -1179,6 +1182,7 @@ class UniversityParser:
             # руководство, контакты и специальности — с сайта, паспорт — из
             # агрегаторов. Набор разделов сайта задаётся настройкой.
             allowed_sections = tuple(self.settings.sections)
+        self._sections = tuple(allowed_sections)
         if not base_url:
             if self._cancelled():
                 self._warnings.append("Сбор остановлен пользователем.")
@@ -1187,6 +1191,7 @@ class UniversityParser:
             self._enrich_aggregators(base_url)
             self._enrich_rector_from_web()
             self._enrich_news_mentions()
+            self._collect_catalog(allowed_sections)
             card = self._build_card(base_url, name, profile_obj, None)
             if self._cache is not None:
                 self._cache.prune()
@@ -1203,7 +1208,9 @@ class UniversityParser:
         sections = list(profile_obj.sections) if profile_obj else []
         # Дополняем профиль и автопоиск разделами, которых нет в профиле:
         # гранты, партнёры, достижения, научная деятельность и т. д.
-        discovered = self._discover_sections(base_url, homepage_soup)
+        configured = {section.name for section in sections}
+        discovered = (self._discover_sections(base_url, homepage_soup)
+                      if set(allowed_sections) - configured else [])
         by_name = {section.name: section for section in sections}
         for section in discovered:
             by_name.setdefault(section.name, section)
@@ -1241,11 +1248,13 @@ class UniversityParser:
         if self._cancelled():
             self._warnings.append("Сбор остановлен пользователем.")
         else:
-            self._enrich_rector_from_web()
-            self._enrich_rectorate()
-            self._enrich_bios()
+            if "leadership" in allowed_sections:
+                self._enrich_rector_from_web()
+                self._enrich_rectorate()
+                self._enrich_bios()
             self._enrich_aggregators(base_url)
             self._enrich_news_mentions()
+            self._collect_catalog(allowed_sections)
         card = self._build_card(base_url, name, profile_obj, homepage_doc)
         if self._cache is not None:
             self._cache.prune()
@@ -1277,11 +1286,13 @@ class UniversityParser:
         self._page_cache.clear()
         self._failed_urls.clear()
         self._timed_out_urls.clear()
+        self._broken_hosts.clear()
         self._documents.clear()
         self._leadership.clear()
         self._contacts.clear()
         self._contact_index.clear()
         self._projects.clear()
+        self._sber_projects.clear()
         self._grants.clear()
         self._research.clear()
         self._partnerships.clear()
@@ -1301,7 +1312,6 @@ class UniversityParser:
         self._official_domain = ""
         self._short_name = ""
         self._rector_profile_url = ""
-        self._broken_hosts.clear()
         self._contact_owners.clear()
         self._raw_pages.clear()
         self._discovered_site = ""
@@ -1503,15 +1513,7 @@ class UniversityParser:
             if sitemap_url in visited:
                 continue
             visited.add(sitemap_url)
-            host = utils.urlparse(sitemap_url).netloc.lower()
-            if host in self._broken_hosts and self.settings.enable_playwright:
-                result = self._fallback_fetch(sitemap_url, "sitemap")
-            else:
-                result = self.client.get(sitemap_url)
-                if result is None and self.settings.enable_playwright:
-                    if "SSL" in (self.client.last_error or ""):
-                        self._broken_hosts.add(host)
-                    result = self._fallback_fetch(sitemap_url, "sitemap")
+            result = self._download_html(sitemap_url, "sitemap")
             if result is None:
                 continue
             locations = re.findall(
@@ -1553,6 +1555,7 @@ class UniversityParser:
     }
 
     def _parse_section(self, section: SectionSpec) -> None:
+        before = self._section_count(section.name)
         for page_url in self._section_page_urls(section):
             if self._cancelled():
                 return
@@ -1565,24 +1568,11 @@ class UniversityParser:
                 continue
             if section.name in self.LIST_SECTIONS:
                 doc, soup = self._expand_ajax_lists(page_url, doc, soup, section)
-            before = self._section_count(section.name)
             self._dispatch_section(section, doc, soup)
-            if (
-                section.name == "projects"
-                and self._section_count(section.name) == before
-                and section.alternatives
-            ):
-                # Страница оказалась не о проектах (например, услуги для
-                # партнёров): пробуем следующий найденный кандидат.
-                alternative = SectionSpec(
-                    name=section.name,
-                    url=section.alternatives[0],
-                    item_selectors=section.item_selectors,
-                    content_selectors=section.content_selectors,
-                    alternatives=section.alternatives[1:],
-                )
-                LOGGER.info("Проекты: %s пуст, пробую %s", section.url, alternative.url)
-                self._parse_section(alternative)
+        if section.name == "projects" and len(self._projects) == before and section.alternatives:
+            alternative = replace(section, url=section.alternatives[0], alternatives=section.alternatives[1:])
+            LOGGER.info("Проекты: нет данных с %s, пробую %s", section.url, alternative.url)
+            self._parse_section(alternative)
 
     def _section_count(self, name: str) -> int:
         return {
@@ -1750,6 +1740,20 @@ class UniversityParser:
         self.client._requests_made = made + 1
         return True
 
+    def _download_html(self, url: str, section: str) -> FetchResult | None:
+        host = utils.urlparse(url).netloc.lower()
+        if host in self._broken_hosts:
+            # Only TLS failures select another transport. Never propagate the
+            # last failure of an unrelated host into this decision.
+            self.client.last_error = self.client.last_error_code = ""
+        else:
+            result = self.client.get(url)
+            if result is not None or not self.settings.enable_playwright:
+                return result
+            if "SSL" in (self.client.last_error or ""):
+                self._broken_hosts.add(host)
+        return self._fallback_fetch(url, section)
+
     def _fallback_fetch(self, url: str, section: str) -> FetchResult | None:
         """Fallback на curl_cffi/Playwright, если requests не смог загрузить.
 
@@ -1765,8 +1769,9 @@ class UniversityParser:
         # 404, запрет robots.txt, лимит запросов, таймаут и DNS браузер не
         # исправит. Резервный загрузчик сначала пробует curl_cffi, а Chromium
         # запускает только при JS-проверке, SPA или отказе TLS.
-        if error_code == "response_too_large" or re.search(
-            r"HTTP 4\d\d|robots\.txt|лимит запросов|Public website required|"
+        if error_code in {"response_too_large", "cancelled", "access_denied", "captcha",
+                          "host_cooldown", "http_retry_exhausted", "http_error"} or re.search(
+            r"HTTP [45]\d\d|капч|Доступ запрещён|robots\.txt|лимит запросов|Public website required|"
             r"Timeout|timed out|NameResolution|Failed to resolve|ConnectionRefused",
             last_error,
         ):
@@ -1776,9 +1781,15 @@ class UniversityParser:
             if not allowed:
                 return None
         if not self._spend_request():
+            self.client.last_error = "Достигнут лимит запросов на обход"
             return None
         response = self._stealth().get(url)
         if not response.ok or StealthFetcher.looks_blocked(response.status_code, response.text):
+            if response.status_code:
+                self.client.last_error = f"HTTP {response.status_code}: {url}"
+                if StealthFetcher.looks_blocked(response.status_code, response.text):
+                    self.client.last_error_code = "captcha"
+                    self.client.last_error = f"Ограничение доступа или капча (HTTP {response.status_code}): {url}"
             return None
         LOGGER.info(
             "%s: requests недоступен, загружено через %s (%s)",
@@ -1801,14 +1812,19 @@ class UniversityParser:
             return None
         if self._cache is not None:
             failure = self._cache.get_failure(canonical)
-            if failure is not None and not self.settings.enable_playwright:
+            if failure is not None and (not self.settings.enable_playwright or re.search(
+                    r"капч|HTTP 429|Доступ запрещён|robots\.txt", str(failure.get("error", "")), re.I)):
                 self._warnings.append(
                     f"{section}: пропущено после недавней ошибки "
                     f"({failure.get('error')}): {canonical}"
                 )
+                stale = self._cache.get_page(canonical, allow_stale=True)
+                if stale and not utils.looks_like_block_page(str(stale["html"]), 200):
+                    return (str(stale["html"]), str(stale.get("final_url") or canonical),
+                            str(stale.get("content_type") or "text/html"), stale, False)
                 return None
             if failure is not None:
-                # Прошлая ошибка (SSL, 403) может быть обойдена браузером.
+                # После ошибки соединения можно повторить загрузку.
                 LOGGER.info(
                     "%s: игнорирую прошлую ошибку (%s), пробую заново: %s",
                     section,
@@ -1817,7 +1833,7 @@ class UniversityParser:
                 )
 
         cached = self._cache.get_page(canonical) if self._cache else None
-        if cached is not None:
+        if cached is not None and not utils.looks_like_block_page(str(cached.get("html") or ""), 200):
             LOGGER.info("CACHE %s", canonical)
             return (
                 str(cached.get("html") or ""),
@@ -1827,17 +1843,7 @@ class UniversityParser:
                 True,
             )
 
-        host = utils.urlparse(canonical).netloc.lower()
-        if host in self._broken_hosts and self.settings.enable_playwright:
-            # Хост уже не отдался обычному HTTP-клиенту: не тратим
-            # таймаут на каждую страницу, сразу идём через браузер.
-            result = self._fallback_fetch(canonical, section)
-        else:
-            result = self.client.get(canonical)
-            if result is None:
-                if "SSL" in (self.client.last_error or ""):
-                    self._broken_hosts.add(host)
-                result = self._fallback_fetch(canonical, section)
+        result = self._download_html(canonical, section)
         if result is None:
             message = (
                 f"{section}: {self.client.last_error or 'не удалось загрузить'} "
@@ -1854,7 +1860,7 @@ class UniversityParser:
                 if self._cache is not None
                 else None
             )
-            if stale is None:
+            if stale is None or utils.looks_like_block_page(str(stale.get("html") or ""), 200):
                 self._warnings.append(message)
                 return None
             self._warnings.append(message + " — использую устаревшую копию из кэша")
@@ -2573,32 +2579,76 @@ class UniversityParser:
     # ------------------------------------------------------------------
     # Проекты, новости, мероприятия
     # ------------------------------------------------------------------
+    def project_catalog(self, website: str, name: str, *, sber: bool):
+        """Collect one independent catalogue without ingesting it into the fact workflow."""
+        self._reset()
+        if sber:
+            self._collect_catalog(["projects"])
+            return self._sber_projects, self._warnings + self._errors
+        self.profile = self._resolve_profile(website, None)
+        sections = [s for s in self.profile.sections if s.name == "projects"] if self.profile else []
+        if not sections:
+            card = self.parse(url=website, name=name, allowed_sections=("projects",))
+            return card.projects, card.warnings + card.errors
+        self._base_url = self.profile.url
+        self._official_domain = utils.urlparse(self._base_url).hostname or ""
+        self._university_name = name
+        for section in sections:
+            self._parse_section(section)
+        return self._projects, self._warnings + self._errors
+
+    def _collect_catalog(self, sections: Sequence[str]) -> None:
+        if self.settings.use_sber_projects and "projects" in sections and not self._cancelled():
+            self._sber_projects = collect_sber_projects(
+                self._fetch_raw, self._warnings, max_items=self.settings.max_items_per_section,
+                max_details=self.settings.max_item_documents if self.settings.fetch_item_pages else 0,
+                cancelled=self._cancelled,
+            )
+
     def _parse_projects(
         self, doc: SourceDocument, soup: BeautifulSoup, section: SectionSpec
     ) -> None:
-        items = self._extract_items(doc, soup, section)
+        if not doc.text and not soup.select_one(".project-card, .pk-slide, table, details"):
+            return
+        if section.attribution_pattern and not re.search(section.attribution_pattern, doc.text, re.I):
+            self._warnings.append(f"Участие вуза в перечисленных программах не подтверждено ({doc.url})")
+            return
+        cards = list(project_cards(soup, doc.url))
+        items = cards or self._extract_items(doc, soup, section)
         if section.require_keywords:
             items = [
                 item
                 for item in items
                 if _has_keyword(f"{item['title']} {item['description']}", PROJECT_TYPE_KEYWORDS)
             ]
-        if len(items) < 2:
+        if not cards and len(items) < 2 and not section.require_keywords:
             # Страница-перечень: «заголовок проекта → руководитель, описание,
             # ссылка „О проекте“» (у УрФУ — «Прорывные научные проекты»).
             headed = self._items_from_headings(doc)
             if len(headed) > len(items):
                 items = headed
-        items = self._enrich_items_with_pages(items, "projects")
+        if section.attribution_pattern:
+            items = [item for item in items if re.search(
+                section.attribution_pattern, item["title"] + " " + item["description"], re.I)]
+        items = self._enrich_items_with_pages(items[:self.settings.max_items_per_section], "projects", doc.url)
         for item in items:
             self._projects.append(self._project_from_item(item, doc))
-        if not items:
+        children = []
+        for item in items:
+            detail, page = self._page_cache.get((canonical_url(item["url"]), "projects"), (None, None))
+            if detail and page and item.get("detail_url"):
+                children.extend(self._project_from_item(child, detail)
+                                for child in subprojects(page, item["title"], detail.url))
+        # When space is limited, keep the parent projects and the most documented children.
+        children.sort(key=lambda project: (bool(project.period), bool(project.status)), reverse=True)
+        self._projects.extend(children[:max(0, self.settings.max_items_per_section - len(items))])
+        if not items and not section.attribution_pattern:
             for item in self._items_from_blocks(doc, PROJECT_TYPE_KEYWORDS):
                 self._projects.append(
                     self._project_from_item(item, doc, default_type="НИР")
                 )
         self._projects = self._dedupe_projects(self._projects)
-        LOGGER.info("Проекты: +%s (всего %s)", len(items), len(self._projects))
+        LOGGER.info("Проекты: всего %s, найдено подпроектов %s", len(self._projects), len(children))
 
     def _parse_news(
         self, doc: SourceDocument, soup: BeautifulSoup, section: SectionSpec
@@ -2607,7 +2657,7 @@ class UniversityParser:
         # Пункт 8: новости старше 24 месяцев не нужны, если это не
         # информация о действующих проектах/партнёрствах.
         items = [item for item in items if not self._is_old_news(item["date"])]
-        items = self._enrich_items_with_pages(items, "project_news")
+        items = self._enrich_items_with_pages(items, "project_news", doc.url)
         items = [item for item in items if not self._is_old_news(item["date"])]
         for item in items:
             haystack = f"{item['title']} {item['description']}".lower()
@@ -2615,14 +2665,15 @@ class UniversityParser:
             # заголовок: иначе любая новость с «исследованием» — «проект».
             if PROJECT_TITLE_RE.search(item["title"]):
                 self._projects.append(self._project_from_item(item, doc))
-            if SBER_RE.search(haystack):
+            if SBER_RE.search(haystack) and COOPERATION_RE.search(haystack):
                 # Сотрудничество со Сбером из новостей официального сайта.
                 self._news_mentions.append(
                     NewsMention(
                         title=item["title"],
-                        url=item["url"] or doc.url,
+                        url=item.get("detail_url") or item["url"] or doc.url,
                         snippet=truncate_text(item["description"], 300),
                         date=item["date"] or None,
+                        collected_at=item.get("collected_at") or doc.retrieved_at,
                         source="official_site",
                         query="",
                     )
@@ -2758,14 +2809,6 @@ class UniversityParser:
         default_type: str = "не определён",
     ) -> Project:
         text = f"{item['title']} {item['description']}"
-        dates = re.findall(
-            r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b|"
-            r"\b\d{1,2}\s+[а-яё]+\s+\d{4}\s*(?:г\.?)?",
-            item["description"],
-            flags=re.IGNORECASE,
-        )
-        parsed_dates = [parse_date(value) for value in dates]
-        parsed_dates = [value for value in parsed_dates if value]
         partners = []
         partner_match = PARTNERS_RE.search(item["description"])
         if partner_match:
@@ -2776,18 +2819,19 @@ class UniversityParser:
             ]
         return Project(
             title=item["title"],
-            type=_classify(text, PROJECT_TYPE_KEYWORDS, default_type),
+            parent_project=item.get("parent_project"),
+            type=item.get("type") or _classify(text, PROJECT_TYPE_KEYWORDS, default_type),
             description=item["description"],
             partners=partners,
             source_quote=truncate_text(
                 item["description"] or item["title"], 300
             ),
-            start_date=parsed_dates[0] if parsed_dates else (item["date"] or None),
-            end_date=parsed_dates[1] if len(parsed_dates) > 1 else None,
+            **project_fields(item),
+            collected_at=item.get("collected_at") or doc.retrieved_at,
             date=item["date"] or None,
             url=item["url"],
-            source_url=doc.url,
-            source_urls=dedupe_preserve([item["url"], doc.url]),
+            source_url=item.get("detail_url") or doc.url,
+            source_urls=dedupe_preserve([item.get("detail_url", ""), item["url"], doc.url]),
         )
 
     def _grant_from_item(
@@ -2888,7 +2932,7 @@ class UniversityParser:
             if not item_url or not is_same_domain(item_url, self._base_url or item_url):
                 enriched.append(item)
                 continue
-            if item_url.rstrip("/") == (self._base_url or "").rstrip("/"):
+            if item_url.rstrip("/") in {(self._base_url or "").rstrip("/"), page_url.rstrip("/")}:
                 enriched.append(item)
                 continue
             if is_event_section and page_url and not _is_detail_url(item_url, page_url):
@@ -2901,13 +2945,19 @@ class UniversityParser:
             if doc is None:
                 enriched.append(item)
                 continue
+            item["detail_url"] = doc.url
+            item["collected_at"] = doc.retrieved_at.isoformat()
+            if section_name == "projects":
+                item["details"] = item.get("details") or item["description"]
+                if detail_soup and not detail_soup.find(id=re.compile(r"^(?:sub)?project\d+$")):
+                    item["details"] += "\n" + doc.text[:2500]
             if section_name == "events" and not item.get("date"):
                 # Event dates are distinct from article publication dates.
                 # Read the event's startDate from its structured markup.
                 event_date = self._event_start_date(detail_soup) if detail_soup else None
                 if event_date:
                     item["date"] = event_date
-            elif not item.get("date") and doc.published_at:
+            elif section_name != "events" and doc.published_at:
                 item["date"] = doc.published_at.date().isoformat()
             if section_name != "events" and not doc.published_at and item.get("date"):
                 try:
@@ -2920,7 +2970,9 @@ class UniversityParser:
                         )
                 except ValueError:
                     pass
-            if len(item.get("description", "")) < 200 and len(doc.text) > 200:
+            if section_name == "projects" and len(item["description"]) < 40 and len(doc.text) > 40:
+                item["description"] = truncate_text(" ".join(doc.text.split()), 600)
+            elif section_name != "projects" and len(item.get("description", "")) < 200 and len(doc.text) > 200:
                 item["description"] = truncate_text(doc.text, 700)
             enriched.append(item)
         return enriched
@@ -3054,7 +3106,7 @@ class UniversityParser:
             url_key = item.get("url", "").split("#")[0]
             if not key or key in seen:
                 continue
-            if url_key and url_key in seen:
+            if url_key and url_key in seen and url_key != doc.url:
                 continue
             seen.add(key)
             if url_key:
@@ -3142,12 +3194,18 @@ class UniversityParser:
         if title in description:
             description = description.replace(title, " ", 1)
         # Убираем дату из описания, если она уже выделена.
-        date_value = self._event_start_date(container) or parse_date(
-            container_text, prefer_future=prefer_future
-        )
+        if prefer_future:
+            date_value = self._event_start_date(container) or parse_date(container_text, prefer_future=True)
+        else:
+            published = HTMLCleaner._published_at(container)
+            dated = re.search(r"(?:^|опубликовано\s*:?\s*)(\d{1,2}\s+[а-яё]+\s+20\d\d|"
+                              r"\d{1,2}[./]\d{1,2}[./]20\d\d|20\d\d-\d\d-\d\d)", container_text, re.I)
+            date_value = published.date().isoformat() if published else None
+            if not date_value and dated:
+                date_value = parse_date(dated[1])
         if not date_value and prefer_future:
             date_value = self._group_heading_date(container)
-        if date_value:
+        if date_value and prefer_future:
             description = re.sub(
                 r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b", " ", description
             )
@@ -3298,31 +3356,26 @@ class UniversityParser:
                 (
                     existing
                     for existing in result
-                    if cls._similar_title(key, _title_key(existing.title))
+                    if existing.parent_project == project.parent_project
+                    and cls._similar_title(key, _title_key(existing.title))
                 ),
                 None,
             )
             if duplicate is None:
                 result.append(project)
                 continue
-            # Оставляем более полную версию и объединяем источники.
-            if len(project.description) > len(duplicate.description):
-                project.partners = dedupe_preserve(
-                    [*project.partners, *duplicate.partners]
-                )
-                project.source_urls = dedupe_preserve(
-                    [*project.source_urls, *duplicate.source_urls]
-                )
-                result[result.index(duplicate)] = project
-            else:
-                duplicate.partners = dedupe_preserve(
-                    [*duplicate.partners, *project.partners]
-                )
-                duplicate.source_urls = dedupe_preserve(
-                    [*duplicate.source_urls, *project.source_urls]
-                )
+            best, other = sorted((duplicate, project), key=lambda p: len(p.description), reverse=True)
+            best.partners = dedupe_preserve([*best.partners, *other.partners])
+            best.source_urls = dedupe_preserve([*best.source_urls, *other.source_urls])
+            if not best.direction or (best.direction_inferred and other.direction and not other.direction_inferred):
+                best.direction, best.direction_inferred = other.direction, other.direction_inferred
+            if not best.period:
+                best.period, best.start_date, best.end_date = other.period, other.start_date, other.end_date
+            best.status = best.status or other.status
+            best.date = best.date or other.date
+            result[result.index(duplicate)] = best
         result.sort(key=lambda item: (item.date or "", item.title), reverse=True)
-        return result[:40]
+        return result
 
     @classmethod
     def _dedupe_events(cls, events: Iterable[Event]) -> list[Event]:
@@ -3706,10 +3759,28 @@ class UniversityParser:
         )
 
     def _enrich_news_mentions(self) -> None:
-        if not self.settings.use_news_search:
-            return
         if not self._university_name and not self._short_name:
             # Без названия фильтр релевантности пропустил бы любые новости о Сбере.
+            return
+        # Hand-picked publication URLs work even if search engines are unavailable.
+        for url in self.settings.news_urls:
+            if self._cancelled():
+                return
+            raw = self._fetch_raw(url, "project_news")
+            if raw is None:
+                continue
+            html, final, content_type, cached, _ = raw
+            doc = HTMLCleaner(max_chars=self.settings.max_document_chars).to_document(
+                html, url=final, section="project_news", content_type=content_type)
+            if cached:
+                doc.retrieved_at = datetime.fromisoformat(cached["retrieved_at"].replace("Z", "+00:00"))
+            mention = NewsSearch.from_document(doc, self._university_name, self._short_name)
+            if mention and not self._is_old_news(mention.date):
+                self._news_mentions.append(mention)
+            else:
+                self._warnings.append(f"Не подтверждена актуальная новость о сотрудничестве со Сбером ({url})")
+        self._merge_news([])
+        if not self.settings.use_news_search:
             return
         fetcher = StealthFetcher(
             timeout=self.settings.timeout,
@@ -3727,18 +3798,7 @@ class UniversityParser:
                 short_name=self._short_name,
                 max_results=self.settings.max_news,
             )
-            # Новости с официального сайта (если обходился раздел новостей)
-            # идут первыми: это первоисточник.
-            merged: list[NewsMention] = []
-            seen_urls: set[str] = set()
-            for mention in [*self._news_mentions, *found]:
-                key = mention.url.split("#")[0].rstrip("/")
-                if key in seen_urls:
-                    continue
-                seen_urls.add(key)
-                merged.append(mention)
-            merged.sort(key=lambda item: item.date or "", reverse=True)
-            self._news_mentions = merged[: max(self.settings.max_news, len(self._news_mentions))]
+            self._merge_news(found)
             if not self._news_mentions and search.outdated:
                 latest = search.outdated[0]
                 self._warnings.append(
@@ -3752,6 +3812,16 @@ class UniversityParser:
         finally:
             fetcher.close()
         LOGGER.info("Новости о Сбере: %s", len(self._news_mentions))
+
+    def _merge_news(self, found: list[NewsMention]) -> None:
+        merged: dict[str, NewsMention] = {}
+        for item in [*self._news_mentions, *found]:
+            key = item.url.split("#")[0].rstrip("/")
+            previous = merged.setdefault(key, item)
+            if not previous.date and item.date:
+                previous.date = item.date
+        ordered = sorted(merged.values(), key=lambda item: item.date or "", reverse=True)
+        self._news_mentions = ordered[:max(self.settings.max_news, len(self._news_mentions))]
 
     def collect_institution_documents(self, urls):
         """Explicit official reference sources, sharing normal crawl limits and TLS."""
@@ -4041,7 +4111,7 @@ class UniversityParser:
             phone=org_phone or None,
         )
 
-        if not self._leadership and base_url:
+        if not self._leadership and base_url and "leadership" in self._sections:
             self._warnings.append(
                 "Руководство не найдено. Проверьте /sveden/struct/ или селекторы "
                 "в config.py; возможно, контент рендерится JavaScript."
@@ -4052,7 +4122,7 @@ class UniversityParser:
         leadership = self._key_leadership()
         contacts = self._key_contacts(leadership)
         specialties = self._specialties or (self._passport.specialties if self._passport else [])
-        if not specialties:
+        if not specialties and "programs" in self._sections:
             self._warnings.append(
                 "Специальности не найдены ни в разделе «Образование» сайта, ни в агрегаторах"
             )
@@ -4069,6 +4139,7 @@ class UniversityParser:
             specialties=specialties,
             cooperation_directions=directions,
             projects=self._projects,
+            sber_projects=self._sber_projects,
             grants=sorted(
                 self._grants,
                 key=lambda item: (item.start_date or "", item.name),
@@ -4425,6 +4496,11 @@ def save_results(
                 "projects": [
                     "name",
                     "description",
+                    "direction",
+                    "status",
+                    "period",
+                    "duration",
+                    "collected_at",
                     "partners",
                     "start_date",
                     "end_date",
@@ -4459,6 +4535,13 @@ def save_results(
         "documents": documents_path,
         "llm_card": llm_card_path,
     }
+    paths["projects"] = directory / f"{slug}_projects_{timestamp}.json"
+    utils.atomic_write_json(paths["projects"], {
+        "university": university_name, "collected_at": card.last_updated.isoformat(),
+        "coverage": {"projects": project_coverage(card.projects),
+                     "sber_projects": project_coverage(card.sber_projects)},
+        **card.model_dump(mode="json", include={"projects", "sber_projects", "news_mentions", "warnings", "errors"}),
+    })
     if change_report is not None:
         utils.atomic_write_json(changes_path, change_report.model_dump(mode="json"))
         paths["changes"] = changes_path
@@ -4588,6 +4671,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Обойти все найденные разделы сайта (гранты, мероприятия, достижения и т. д.).",
     )
     parser.add_argument(
+        "--news-url", action="append", default=[], type=_news_url,
+        help="Прямая ссылка на публикацию о сотрудничестве. Можно повторять.",
+    )
+    parser.add_argument(
+        "--no-sber-projects", action="store_true", help="Не загружать отдельный каталог проектов Сбера.",
+    )
+    parser.add_argument(
         "--no-news-search",
         action="store_true",
         help="Не искать новости о сотрудничестве со Сбером.",
@@ -4642,6 +4732,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _news_url(value: str) -> str:
+    parsed = utils.urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+        raise argparse.ArgumentTypeError("Ожидается URL публикации с http или https")
+    return canonical_url(value)
+
+
 def _settings_from_args(args: argparse.Namespace) -> Settings:
     settings = Settings.from_env()
     if args.output_dir:
@@ -4680,6 +4777,9 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         settings.sections = ALL_SECTIONS
     if args.no_news_search:
         settings.use_news_search = False
+    settings.news_urls = tuple(dict.fromkeys(args.news_url))
+    if args.no_sber_projects:
+        settings.use_sber_projects = False
     if args.no_rector_lookup:
         settings.rector_lookup = False
     if args.search_engine:

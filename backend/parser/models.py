@@ -137,6 +137,13 @@ class Project(BaseModel):
     name: str = ""
     type: str = "не определён"
     description: str = ""
+    direction: str | None = None
+    direction_inferred: bool = False
+    parent_project: str | None = None
+    status: str | None = None
+    period: str | None = None
+    duration: str | None = None
+    collected_at: datetime = Field(default_factory=utc_now)
     partners: list[str] = Field(default_factory=list)
     source_quote: Optional[str] = None
     start_date: Optional[str] = None
@@ -312,6 +319,7 @@ class NewsMention(BaseModel):
     url: str
     snippet: str = ""
     date: Optional[str] = None
+    collected_at: datetime = Field(default_factory=utc_now)
     source: str = ""
     query: str = ""
 
@@ -459,6 +467,12 @@ class SourceDocument(BaseModel):
         text = self.text or ""
         if not text:
             return []
+        if self.file_sha256 and self.fragments:
+            return [
+                {"fragment_id": f.fragment_id, "start": f.start, "end": f.end,
+                 "text": text[f.start:f.end], "page_number": f.page_number}
+                for f in self.fragments
+            ]
         max_chars = max(500, max_chars)
         overlap = max(0, min(overlap, max_chars // 2))
         chunks: list[dict[str, object]] = []
@@ -523,6 +537,7 @@ class SourceDocument(BaseModel):
                 "content": self.text,
                 "content_hash": self.text_hash,
                 "content_type": self.content_type,
+                **({"file_sha256": self.file_sha256, "metadata": self.metadata} if self.file_sha256 else {}),
                 "fragments": fragments,
             },
         }
@@ -564,6 +579,7 @@ class UniversityData(BaseModel):
     leadership: list[Leadership] = Field(default_factory=list)
     contacts: list[Contact] = Field(default_factory=list)
     projects: list[Project] = Field(default_factory=list)
+    sber_projects: list[Project] = Field(default_factory=list)
     grants: list[Grant] = Field(default_factory=list)
     research: list[ResearchItem] = Field(default_factory=list)
     units: list[Unit] = Field(default_factory=list)
@@ -589,6 +605,7 @@ class UniversityData(BaseModel):
             "leadership": len(self.leadership),
             "contacts": len(self.contacts),
             "projects": len(self.projects),
+            "sber_projects": len(self.sber_projects),
             "grants": len(self.grants),
             "research": len(self.research),
             "units": len(self.units),

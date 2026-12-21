@@ -10,9 +10,9 @@
 
 ## Запуск
 
-Дополнение Демо 1: официальные текстовые PDF можно передать через `pdf_sources`
-серверного сценария. Номера выбранных страниц и хеш файла сохраняются вместе с
-цитатами; PDF/сканы не превращаются в HTML. Подробнее —
+В `pdf_sources` серверного сценария можно передать официальные PDF со слоем
+текста, сканы и смешанные документы. Номера выбранных страниц и хеш файла
+сохраняются вместе с цитатами. Подробнее —
 [`DOSSIER_PIPELINE.md`](docs/llm/DOSSIER_PIPELINE.md#pdf-и-предпросмотр).
 
 Из каталога `backend/`:
@@ -115,14 +115,84 @@ POST /api/v1/ai/cards/intake
 для остальных сайтов разделы ищутся автоматически по меню, ссылкам,
 `sitemap.xml` и ключевым словам.
 
+## Проверка проектов и новостей
+
+Пример запуска из `backend/` в PowerShell. Лимит 75 позволяет увидеть все
+подпроекты в проверенной выборке ВШЭ. По умолчанию парсер оставляет до
+30 записей на страницу списка.
+
+```powershell
+$env:PARSER_MAX_ITEMS = "75"
+python -m parser.main --profile hse --sections projects --playwright --no-aggregators --no-news-search --no-rector-lookup --no-bios --no-cache --max-item-docs 5
+python -m parser.main --profile urfu --sections news --no-aggregators --no-news-search --playwright --news-url "https://corp.cnews.ru/news/line/2026-07-07_airisberbank_i_urfu_otkryli"
+```
+
+Файл `*_projects_<timestamp>.json` содержит списки `projects` и
+`sber_projects`, сводку заполненности `coverage`, новости `news_mentions`,
+предупреждения и ошибки. [Проверка источников и результаты](docs/PROJECT_AUDIT.md).
+
+* `projects` содержит проекты и подпроекты вуза. `parent_project` связывает
+  вложенную карточку с родительской. `direction_inferred=true` помечает
+  тематическую классификацию по тексту. `type` обозначает тип проекта.
+* `sber_projects` — отдельный каталог программ, площадок и курсов Сбера.
+  Позиция в нём не подтверждает сотрудничество с выбранным вузом. Каталог
+  собирается при выборе раздела `projects`. Его можно отключить через
+  `--no-sber-projects` или `PARSER_SBER_PROJECTS=0`. Серверный сборщик
+  официальных документов для LLM не подмешивает материалы каталога к фактам
+  вуза. Справочник предложений для переговоров в `llm/partnership.py`
+  по-прежнему проверяется вручную.
+* `status` и `period` заполняются при наличии подтверждения в карточке.
+  Годы хранятся без вымышленного дня и месяца. `start_date` и `end_date`
+  заполняются при точных датах. `duration` содержит длительность обучения.
+  `date` — дата публикации материала, `collected_at` — дата получения
+  исходной страницы. Для копии из кэша сохраняется исходное время загрузки.
+  В `url` записана ссылка на объект, в `source_url` и `source_urls` — источники.
+* При недоступности поиска можно повторить `--news-url URL` для нескольких
+  публикаций. Ссылки проверяются и с `--no-news-search`. Проверяется
+  присутствие в тексте Сбера, названия вуза и признаков сотрудничества.
+  Для новости сохраняются `url`, `source`, `date` и `collected_at`.
+
+## OCR для PDF
+
+Для установки Python-зависимостей выполните `python -m pip install -r requirements.txt`
+в каталоге `backend/`. Dockerfile также устанавливает русскую и английскую
+модели Tesseract. Локально поместите файлы `rus.traineddata` и
+`eng.traineddata` в папку `tessdata` своего виртуального окружения или укажите
+путь к папке моделей в `TESSDATA_PREFIX`. Пример для активированного окружения
+в PowerShell приведён ниже.
+
+```powershell
+$dir = Join-Path $env:VIRTUAL_ENV 'tessdata'
+New-Item -ItemType Directory -Force $dir | Out-Null
+foreach ($lang in 'rus','eng') {
+    Invoke-WebRequest "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$lang.traineddata" -OutFile (Join-Path $dir "$lang.traineddata")
+}
+```
+
+По умолчанию `PARSER_OCR_LANG=rus+eng`. Для отключения распознавания задайте
+`PARSER_OCR=0`. Парсер сначала читает текстовый слой. Страницы без текста
+или только с номером обрабатываются локально через PDFium и Tesseract
+в отдельном процессе. Действуют лимиты в 20 попыток на PDF, 20 секунд на
+страницу и 120 секунд на проход OCR. Автоподбор страниц отчёта использует
+тот же результат распознавания. Для длинного скана укажите нужные страницы
+через `pdf_sources[].pages` с нумерацией от единицы.
+
+В `metadata` доступны `pdf_ocr_pages`, `pdf_pages_without_text` и
+`pdf_ocr_errors`. Каждый фрагмент PDF сохраняет `page_number` и смещения
+в тексте документа. Проверьте числа, ФИО и таблицы по исходному PDF.
+
 ## Агрегаторы, фото ректора и новости о Сбере
 
-- `curl_cffi` с TLS-отпечатком Chrome; при 403/Cloudflare и флаге
-  `--playwright` подключается браузерный stealth-рендеринг.
+- Для временных ошибок HTTP 408, 429, 500, 502, 503 и 504 действуют
+  `PARSER_RETRIES` и экспоненциальная задержка `PARSER_BACKOFF`. Парсер
+  учитывает `Retry-After` в секундах и в формате HTTP-даты. При ожидании
+  дольше минуты текущий запрос откладывается. При 401, 403 и CAPTCHA
+  содержимое не сохраняется как документ. При доступной старой копии парсер
+  указывает её возраст через исходную дату и `metadata.cache_status=stale`.
+  Для ошибок TLS и JS-страниц можно включить `--playwright`.
 - Вузопедия и Поступи.Онлайн дают паспорт: город, статус, общежитие, военную
   кафедру, факультеты и специальности. Если поиск Вузопедии закрыт проверкой
-  «вы не бот», карточка вуза ищется через обычный поисковик; саму проверку
-  проходит только браузер (`--playwright` и `python -m playwright install chromium`).
+  «вы не бот», карточка вуза ищется через обычный поисковик.
 - Для ректора извлекается прямая ссылка на фото (`img`, CSS `background-image`,
   `og:image`), статус (ректор / и.о.), телефон и email приёмной.
 - Новости о сотрудничестве со Сбером ищутся по запросам
@@ -169,6 +239,7 @@ python -m parser.main --profile hse --no-aggregators --no-news-search
 data/output/<slug>/<slug>_card.json
 data/output/<slug>/<slug>_documents_<timestamp>.json
 data/output/<slug>/<slug>_llm_card_<timestamp>.json
+data/output/<slug>/<slug>_projects_<timestamp>.json
 data/output/<slug>/<slug>_changes_<timestamp>.json
 data/parser.sqlite3
 data/cache/pages.json

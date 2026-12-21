@@ -55,7 +55,7 @@ def build_card(
         fetch_bios=False,
         fetch_item_pages=False,
         max_bios=0,
-        max_retries=1,
+        max_retries=2,
         timeout=20.0,
         max_total_requests=40,
     )

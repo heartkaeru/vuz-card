@@ -39,6 +39,9 @@ class DemoRepository(LLMRepository):
               id TEXT PRIMARY KEY, name TEXT NOT NULL, city TEXT NOT NULL, website TEXT NOT NULL,
               version INTEGER NOT NULL DEFAULT 1, latest_run TEXT REFERENCES llm_run(run_id),
               created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS project_catalog (
+              scope TEXT PRIMARY KEY, card_id TEXT REFERENCES llm_card(id) ON DELETE CASCADE,
+              payload TEXT NOT NULL CHECK(json_valid(payload)));
             CREATE TABLE IF NOT EXISTS llm_job (
               id TEXT PRIMARY KEY, card_id TEXT NOT NULL REFERENCES llm_card(id),
               request_key TEXT NOT NULL, task_type TEXT NOT NULL,
@@ -308,6 +311,40 @@ class DemoRepository(LLMRepository):
     def card(self, card_id):
         with closing(connect(self.path)) as db:
             return self._read_card(db, card_id)
+
+    def project_catalog(self, card_id):
+        with closing(connect(self.path)) as db:
+            self._read_card(db, card_id)
+            rows = db.execute("SELECT card_id,payload FROM project_catalog WHERE card_id=? OR scope='sber'",
+                              (card_id,))
+            return {"university" if owner else "sber": json.loads(data) for owner, data in rows}
+
+    def save_project_catalog(self, card_id, projects, warnings, *, initial=False):
+        """Unreviewed source data never changes a decision in llm_run."""
+        scope = "card:" + card_id if card_id else "sber"
+        with closing(connect(self.path)) as db, db:
+            if card_id is not None:
+                self._read_card(db, card_id)
+            old = db.execute("SELECT payload FROM project_catalog WHERE scope=?", (scope,)).fetchone()
+            previous = json.loads(old[0]) if old else {}
+            if initial and previous.get("items"):
+                return
+            items = [p.model_dump(mode="json") for p in projects]
+            older = previous.get("items", [])
+            # Keep dated copies only for sources that failed, not courses removed from a live page.
+            if not items:
+                items = [dict(item, stale=True) for item in older]
+            elif card_id is None and warnings:
+                fresh = {item["url"] for item in items}
+                for item in older:
+                    if item["url"] not in fresh and any(
+                        f"({url})" in warning for warning in warnings for url in item["source_urls"]
+                    ):
+                        items.append(dict(item, stale=True))
+            payload = dict(items=items, stale=any(item.get("stale") for item in items),
+                           warnings=warnings, checked_at=stamp().isoformat())
+            db.execute("INSERT INTO project_catalog VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET payload=excluded.payload",
+                       (scope, card_id, json.dumps(payload, ensure_ascii=False)))
 
     def has_card(self, card_id):
         with closing(connect(self.path)) as db:

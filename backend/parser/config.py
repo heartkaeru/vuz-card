@@ -101,6 +101,8 @@ class Settings:
     aggregator_sources: str = "vuzopedia,postupi"
     aggregator_url: str = ""
     use_news_search: bool = True
+    news_urls: tuple[str, ...] = ()
+    use_sber_projects: bool = True
     rector_lookup: bool = True
     search_engine: str = "auto"
     max_news: int = 5
@@ -149,6 +151,7 @@ class Settings:
             ),
             aggregator_url=os.getenv("PARSER_AGGREGATOR_URL", ""),
             use_news_search=_env_bool("PARSER_NEWS_SEARCH", True),
+            use_sber_projects=_env_bool("PARSER_SBER_PROJECTS", True),
             rector_lookup=_env_bool("PARSER_RECTOR_LOOKUP", True),
             search_engine=os.getenv("PARSER_SEARCH_ENGINE", "auto"),
             max_news=max(1, _env_int("PARSER_MAX_NEWS", 5)),
@@ -179,6 +182,8 @@ class SectionSpec:
     require_keywords: bool = False
     # Запасные адреса раздела, если основной оказался пустым.
     alternatives: tuple[str, ...] = ()
+    # A national program directory alone does not establish participation.
+    attribution_pattern: str = ""
 
 
 @dataclass(frozen=True)
@@ -274,11 +279,12 @@ UNIVERSITY_PROFILES: dict[str, UniversityProfile] = {
                 description="Контактная информация",
             ),
             SectionSpec(
-                name="projects",
+                name="research",
                 url="https://spbu.ru/nauka/laboratorii-i-centry",
                 content_selectors=("main.page-main-content", "main"),
                 description="Лаборатории и научные центры (НИР)",
             ),
+            SectionSpec(name="projects", url="https://spbu.ru/nauka/arkticheskie-proekty-spbgu"),
             SectionSpec(
                 name="news",
                 url="https://spbu.ru/news-events/novosti",
@@ -322,11 +328,11 @@ UNIVERSITY_PROFILES: dict[str, UniversityProfile] = {
                 description="Контакты подразделений",
             ),
             SectionSpec(
-                name="projects",
+                name="research",
                 url="https://www.hse.ru/science/",
-                require_keywords=True,
-                description="Научные проекты и гранты",
             ),
+            SectionSpec(name="projects", url="https://stratpro.hse.ru/",
+                        description="Стратегические проекты НИУ ВШЭ"),
             SectionSpec(
                 name="news",
                 url="https://www.hse.ru/news/",
@@ -435,6 +441,8 @@ UNIVERSITY_PROFILES: dict[str, UniversityProfile] = {
             SectionSpec(
                 name="projects",
                 url="https://www.rsuh.ru/science/nac_project/",
+                content_selectors=(".mid1",),
+                attribution_pattern=r"\bРГГУ\b|российск\w+ государственн\w+ гуманитарн\w+ университет",
                 description="Национальные проекты и инициативы",
             ),
             SectionSpec(

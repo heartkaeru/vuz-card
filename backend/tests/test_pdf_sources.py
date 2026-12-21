@@ -1,9 +1,15 @@
 import asyncio
 import hashlib
 import io
+from pathlib import Path
+import os
+import subprocess
+import sys
+from unittest.mock import Mock
 
 import pytest
-from pypdf import PdfWriter
+from PIL import Image, ImageDraw, ImageFont
+from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
 
 from app.services.llm.client import FixtureProvider
@@ -79,6 +85,83 @@ def test_pdf_partial_selection_keeps_absolute_page_number():
     document = pdf_document(sample_pdf(), url="https://university.example/report.pdf", pages=[2])
     assert document.metadata["partial_pdf"] == "true"
     assert all(f.page_number == 2 for f in document.fragments)
+
+
+def mixed_pdf():
+    image = Image.new("RGB", (1320, 480), "white")
+    draw = ImageDraw.Draw(image)
+    draw.multiline_text((70, 80), "Test University report\nStudents 1200 persons\nEducation and research",
+                        font=ImageFont.load_default(size=66), fill="black", spacing=16)
+    scan = io.BytesIO()
+    image.save(scan, format="PDF", resolution=160)
+    writer = PdfWriter()
+    writer.add_page(PdfReader(io.BytesIO(sample_pdf())).pages[0])
+    writer.add_page(PdfReader(scan).pages[0])
+    result = io.BytesIO()
+    writer.write(result)
+    return result.getvalue()
+
+
+def test_mixed_scan_ocr_only_for_second_page_and_evidence(monkeypatch):
+    content = mixed_pdf()
+    text = "Численность студентов 1200 человек."
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=text.encode()))
+    monkeypatch.setattr("parser.pdf_source.subprocess.run", run)
+    monkeypatch.setenv("PARSER_OCR", "1")
+    doc = pdf_document(content, url="https://university.example/main.pdf")
+    assert run.call_count == 1 and run.call_args.args[0][-1] == "2"
+    assert doc.metadata["pdf_ocr_pages"] == "2" and doc.metadata["pdf_pages_without_text"] == ""
+    native = to_llm_document(doc, include_contact_hints=False)
+    assert native["file_sha256"] == hashlib.sha256(content).hexdigest()
+    assert native["text"].startswith("Test University report")
+    last = native["fragments"][-1]
+    assert last["page_number"] == 2 and native["text"][last["start"]:last["end"]] == text
+    exported = doc.to_llm_record("Test University", "university.example")["document"]
+    assert exported["file_sha256"] == native["file_sha256"]
+    assert exported["fragments"][-1]["page_number"] == 2
+    assert exported["fragments"][-1]["text"] == text
+
+
+def test_auto_report_ranks_scans_without_second_ocr(monkeypatch):
+    from app.services.llm.report_sources import official_report_document
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="Стратегический проект «Север»".encode()))
+    monkeypatch.setattr("parser.pdf_source.subprocess.run", run)
+    monkeypatch.setenv("PARSER_OCR", "1")
+    url = "https://university.example/report.pdf"
+    client = Mock()
+    client.get.return_value = Mock(content=mixed_pdf(), final_url=url)
+    doc = official_report_document(client, url, url, max_bytes=5000000, max_chars=120000)
+    assert "Север" in doc.text and doc.metadata["pdf_ocr_pages"] == "2"
+    assert run.call_count == 1
+
+
+def test_ocr_timeout_partial_results_and_disabled_mode(monkeypatch):
+    content = mixed_pdf()
+    run = Mock(side_effect=subprocess.TimeoutExpired("ocr", 20))
+    monkeypatch.setattr("parser.pdf_source.subprocess.run", run)
+    monkeypatch.setenv("PARSER_OCR", "1")
+    url = "https://university.example/scan.pdf"
+    doc = pdf_document(content, url=url)
+    assert doc.metadata["pdf_ocr_errors"] == "2:pdf_ocr_timeout"
+    assert doc.metadata["pdf_pages_without_text"] == "2" and doc.text.startswith("Test University")
+    with pytest.raises(PDFSourceError, match="pdf_ocr_timeout"):
+        pdf_document(content, url=url, pages=[2])
+    monkeypatch.setenv("PARSER_OCR", "0")
+    with pytest.raises(PDFSourceError, match="pdf_text_not_found_ocr_required"):
+        pdf_document(content, url=url, pages=[2])
+    assert run.call_count == 2
+
+
+def test_real_ocr_when_language_pack_installed(monkeypatch):
+    local = Path(sys.prefix) / "tessdata"
+    folder = Path(os.getenv("TESSDATA_PREFIX") or (local if local.exists() else "/usr/share/tesseract-ocr/5/tessdata"))
+    if not (folder / "eng.traineddata").exists():
+        pytest.skip("Install the English Tesseract model to run the engine test")
+    monkeypatch.setenv("PARSER_OCR", "1")
+    monkeypatch.setenv("PARSER_OCR_LANG", "eng")
+    doc = pdf_document(mixed_pdf(), url="https://university.example/scan.pdf", pages=[2])
+    assert "1200" in doc.text and doc.metadata["pdf_ocr_pages"] == "2"
+    assert all(f.page_number == 2 for f in doc.fragments)
 
 
 def test_literal_value_and_selector_can_coexist_without_accepting_an_invention():

@@ -194,7 +194,13 @@ def to_university_detail(
         "officials": to_officials(card, institution_id=institution_id),
         "fot_volume": None,
         "contracts_count": 0,
-        "active_projects": [project.name for project in card.projects[:20]],
+        "active_projects": [
+            project.name for project in card.projects
+            if (project.status or "").casefold() in {
+                "активен", "активный", "реализуется", "в реализации", "в работе",
+                "действующий", "в процессе реализации",
+            }
+        ][:20],
     }
 
 

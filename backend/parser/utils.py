@@ -12,6 +12,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -1054,7 +1055,7 @@ def looks_like_block_page(html: str, status_code: int) -> bool:
 
     if status_code in {403, 429, 503}:
         return True
-    if not html or len(html) > 200_000:
+    if not html:
         return False
     text = visible_text_from_html(html)
     # Заглушки антибота короткие. Длинная страница, где просто упомянуты
@@ -1065,6 +1066,12 @@ def looks_like_block_page(html: str, status_code: int) -> bool:
         "подтвердите, что вы не робот",
         "подтвердите что вы не робот",
         "вы не робот",
+        "введите символы с картинки",
+        "подозрительная активность",
+        "suspicious activity",
+        "доступ заблокирован",
+        "verify you are human",
+        "just a moment",
         "введите капчу",
         "captcha",
         "access denied",
@@ -1080,7 +1087,13 @@ def looks_like_block_page(html: str, status_code: int) -> bool:
         "проверка браузера",
         "checking your browser",
     )
-    return any(marker in text for marker in markers)
+    if any(marker in text for marker in markers):
+        return True
+    # A challenge can consist of a single form and a large inline script.
+    # An embedded recaptcha on a normal contact page is not a challenge.
+    return len(text) < 160 and bool(re.search(
+        r'<(?:form|iframe)\b[^>]*(?:action|src)=["\'][^"\']*(?:/showcaptcha|/captcha/|challenges\.cloudflare\.com)',
+        html, re.I))
 
 
 ROBOTS_AGENT = "VuzCardBot"
@@ -1169,7 +1182,7 @@ class RobotsPolicy:
                 parser.set_url(robots_url)
                 parser.parse(["User-agent: *", "Disallow: /"])
                 LOGGER.warning("robots.txt вернул %s (%s), обход отложен", response.status_code, robots_url)
-            elif response.status_code in {401, 403}:
+            elif response.status_code in {401, 403, 429}:
                 # RFC 9309: доступ к robots.txt запрещён — обход запрещён.
                 parser = RobotFileParser()
                 parser.set_url(robots_url)
@@ -1210,7 +1223,17 @@ class HttpClient:
         self._requests_made = 0
         self.last_error: str = ""
         self.last_error_code: str = ""
+        self._blocked_until: dict[str, float] = {}
         self.cancel_event: threading.Event | None = None
+
+    def _pause(self, seconds: float) -> bool:
+        if self.cancel_event is None:
+            time.sleep(seconds)
+        elif self.cancel_event.wait(seconds):
+            self.last_error_code = "cancelled"
+            self.last_error = "Сбор остановлен пользователем"
+            return False
+        return True
 
     def _next_user_agent(self) -> str:
         with self._ua_lock:
@@ -1236,6 +1259,11 @@ class HttpClient:
 
         self.last_error = ""
         self.last_error_code = ""
+        host = urlparse(url).netloc.lower()
+        if self._blocked_until.get(host, 0) > time.monotonic():
+            self.last_error_code = "host_cooldown"
+            self.last_error = f"Повторный запрос отложен после ограничения на {host}"
+            return None
         if self.cancel_event is not None and self.cancel_event.is_set():
             self.last_error_code = "cancelled"
             self.last_error = "Сбор остановлен пользователем"
@@ -1260,7 +1288,6 @@ class HttpClient:
                 LOGGER.warning(describe_error(self.last_error))
                 return None
 
-        last_exception: Exception | None = None
         for attempt in range(1, self.settings.max_retries + 1):
             if self.cancel_event is not None and self.cancel_event.is_set():
                 self.last_error_code = "cancelled"
@@ -1319,27 +1346,8 @@ class HttpClient:
                     elapsed,
                 )
 
-                if response.status_code == 429:
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    host = urlparse(url).netloc.lower()
-                    self.limiter.set_host_delay(
-                        host, self.limiter.current_delay(host) * 1.5
-                    )
-                    self.last_error = f"429 Too Many Requests: {url}"
-                    LOGGER.warning(
-                        "%s; пауза %.1f с (попытка %s/%s)",
-                        describe_error(self.last_error),
-                        retry_after or self.settings.backoff_factor * attempt,
-                        attempt,
-                        self.settings.max_retries,
-                    )
-                    if not is_last_attempt:
-                        time.sleep(
-                            min(retry_after or _backoff_seconds(attempt, self.settings.backoff_factor), MAX_RETRY_AFTER)
-                        )
-                    continue
-
                 if response.status_code in {401, 403}:
+                    self.last_error_code = "access_denied"
                     self.last_error = (
                         f"Доступ запрещён ({response.status_code}): {url}. "
                         "Обход блокировки не выполняется."
@@ -1347,38 +1355,39 @@ class HttpClient:
                     LOGGER.error(describe_error(self.last_error))
                     return None
 
-                if response.status_code >= 500:
-                    self.last_error = f"Ошибка сервера {response.status_code}: {url}"
+                if response.status_code != 429 and looks_like_block_page(body, 200):
+                    self.last_error_code = "captcha"
+                    self.last_error = f"Капча или блокировка сайта: {url}"
+                    delay = _parse_retry_after(response.headers.get("Retry-After"))
+                    self._blocked_until[host] = time.monotonic() + max(1800, delay or 0)
                     LOGGER.warning(describe_error(self.last_error))
-                    last_exception = FetchError(self.last_error)
-                    host = urlparse(url).netloc.lower()
-                    self.limiter.set_host_delay(
-                        host, self.limiter.current_delay(host) * 1.5
-                    )
-                    retry_after = (
-                        _parse_retry_after(response.headers.get("Retry-After"))
-                        if response.status_code == 503
-                        else None
-                    )
-                    if not is_last_attempt:
-                        time.sleep(
-                            min(retry_after or _backoff_seconds(attempt, self.settings.backoff_factor), MAX_RETRY_AFTER)
-                        )
+                    return None
+
+                if response.status_code in {408, 429, 500, 502, 503, 504}:
+                    self.last_error_code = "http_retry_exhausted"
+                    self.last_error = f"HTTP {response.status_code}: {url}"
+                    delay = _parse_retry_after(response.headers.get("Retry-After"))
+                    if delay is None:
+                        delay = _backoff_seconds(attempt, self.settings.backoff_factor)
+                    LOGGER.warning("%s, попытка %s/%s, пауза %.1f с",
+                                   describe_error(self.last_error), attempt, self.settings.max_retries, delay)
+                    if delay > MAX_RETRY_AFTER or is_last_attempt:
+                        if response.status_code == 429 or response.headers.get("Retry-After"):
+                            self._blocked_until[host] = time.monotonic() + delay
+                        return None
+                    response.close()
+                    response = None
+                    if not self._pause(delay):
+                        return None
                     continue
 
                 if response.status_code >= 400:
+                    self.last_error_code = "http_error"
                     self.last_error = f"HTTP {response.status_code}: {url}"
                     LOGGER.error(describe_error(self.last_error))
                     return None
 
-                if looks_like_block_page(body, response.status_code):
-                    self.last_error = (
-                        f"Похоже на капчу/заглушку Anti-DDoS: {url}. "
-                        "Автоматический обход не выполняется."
-                    )
-                    LOGGER.error(describe_error(self.last_error))
-                    return None
-
+                self.last_error = self.last_error_code = ""
                 return FetchResult(
                     url=url,
                     final_url=response.url,
@@ -1391,7 +1400,7 @@ class HttpClient:
                     content=content if is_pdf else b"",
                 )
             except requests.RequestException as exc:
-                last_exception = exc
+                self.last_error_code = "network_error"
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 LOGGER.warning(
                     "Попытка %s/%s для %s не удалась: %s",
@@ -1400,16 +1409,14 @@ class HttpClient:
                     url,
                     describe_error(exc),
                 )
-                if not is_last_attempt:
-                    time.sleep(
-                        _backoff_seconds(attempt, self.settings.backoff_factor)
-                    )
+                if isinstance(exc, (requests.exceptions.SSLError, requests.exceptions.InvalidURL)):
+                    return None
+                if not is_last_attempt and not self._pause(_backoff_seconds(attempt, self.settings.backoff_factor)):
+                    return None
             finally:
                 if response is not None:
                     response.close()
 
-        if last_exception:
-            self.last_error = f"{type(last_exception).__name__}: {last_exception}"
         LOGGER.error("Не удалось загрузить %s: %s", url, describe_error(self.last_error))
         return None
 
@@ -1426,9 +1433,15 @@ def _backoff_seconds(attempt: int, factor: float) -> float:
 def _parse_retry_after(value: str | None) -> float | None:
     if not value:
         return None
+    value = value.strip()
+    if re.fullmatch(r"\d{1,12}(?:\.\d+)?", value):
+        return float(value)
     try:
-        return max(0.0, float(value))
-    except ValueError:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

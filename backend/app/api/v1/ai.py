@@ -115,7 +115,7 @@ def get_collector():
                 include_institution=False, public_site_only=False, cancel_event=None):
         settings = Settings.from_env()
         # The LLM needs source documents from the official site, including on refresh.
-        settings.max_retries = 1
+        settings.max_retries = min(settings.max_retries, 2)
         settings.timeout = min(settings.timeout, 20)
         settings.max_total_requests = min(settings.max_total_requests, 30)
         settings.fetch_item_pages = False
@@ -132,6 +132,8 @@ def get_collector():
         # а занимают минуты: в этом сценарии они не нужны.
         settings.use_aggregators = False
         settings.use_news_search = False
+        # Каталог Сбера не является свидетельством участия конкретного вуза.
+        settings.use_sber_projects = False
         client = HttpClient(settings, session=public_site_session()) if public_site_only else None
         parser = UniversityParser(settings, client=client)
         if cancel_event is not None:
@@ -200,7 +202,11 @@ def get_collector():
                 if document.metadata.get("partial_pdf") == "true":
                     result.warnings.append(f"PDF: обработаны страницы {document.metadata['pdf_selected_pages']} из {document.metadata['pdf_page_count']}; полный отчёт не обработан.")
                 if document.metadata.get("pdf_pages_without_text"):
-                    result.warnings.append("pdf_pages_without_text_ocr_required")
+                    result.warnings.append(f"PDF без текста на страницах {document.metadata['pdf_pages_without_text']}")
+                if document.metadata.get("pdf_ocr_pages"):
+                    result.warnings.append(f"Проверьте распознанный текст PDF на страницах {document.metadata['pdf_ocr_pages']}")
+                if document.metadata.get("pdf_ocr_errors"):
+                    result.warnings.append(f"Ошибки OCR по страницам {document.metadata['pdf_ocr_errors']}")
             for document in reversed(reference_documents):
                 previous = existing.get(document.url)
                 if previous:
@@ -377,6 +383,9 @@ async def collect_job(repository, pipeline, collector, card, job_id, leadership_
             raise asyncio.CancelledError
         LOGGER.info("Source collection completed: job_id=%s elapsed_seconds=%.2f documents=%d warnings=%d errors=%d",
                     job_id, perf_counter() - started, len(parsed.documents), len(parsed.warnings), len(parsed.errors))
+        # A general crawl skips detail pages. Never replace a dedicated catalogue with this subset.
+        if getattr(parsed, "projects", None):
+            repository.save_project_catalog(card["id"], parsed.projects, [], initial=True)
         for parse_warning in parsed.warnings:
             LOGGER.warning("Предупреждение парсера: вуз=%s, причина=%s",
                            card["name"], describe_error(parse_warning))
@@ -655,6 +664,100 @@ async def get_card(card_id: str, repository=Depends(get_repository)):
             "approved_facts": effective_facts(run) if run else []}
 
 
+def collected_materials(snapshot):
+    """Show the exact text used by extraction, even if the online PDF has changed."""
+    reports = []
+    for doc in snapshot.get("documents", []):
+        if not doc.get("file_sha256") or not doc.get("url", "").startswith(("https://", "http://")):
+            continue
+        meta = doc.get("metadata") or {}
+        ocr = set(meta.get("pdf_ocr_pages", "").split(","))
+        spans = {}
+        for fragment in doc.get("fragments", []):
+            page = fragment.get("page_number")
+            if page:
+                start, end = spans.get(page, (fragment["start"], fragment["end"]))
+                spans[page] = min(start, fragment["start"]), max(end, fragment["end"])
+        reports.append({
+            "url": doc["url"], "collected_at": doc.get("retrieved_at"),
+            "page_count": meta.get("pdf_page_count"), "selected": meta.get("pdf_selected_pages"),
+            "blank": meta.get("pdf_pages_without_text"), "errors": meta.get("pdf_ocr_errors"),
+            "pages": [{"number": page, "ocr": str(page) in ocr, "text": doc["text"][start:end]}
+                      for page, (start, end) in sorted(spans.items())],
+        })
+    news = [item for item in snapshot.get("news_mentions", [])
+            if item.get("url", "").startswith(("https://", "http://"))]
+    return {"pdf": reports, "news": news}
+
+
+@router.get("/runs/{run_id}/sources")
+def run_sources(run_id: str, repository=Depends(get_repository)):
+    return collected_materials(checked(lambda: repository.source_card(run_id)))
+
+
+_catalog_jobs: set[str] = set()
+_catalog_lock = threading.Lock()
+
+
+def catalog_state(repository, card_id):
+    with _catalog_lock:
+        data = repository.project_catalog(card_id)
+        data["updating"] = [key for key in ("university", "sber")
+                            if ("sber" if key == "sber" else card_id) in _catalog_jobs]
+    return data
+
+
+@router.get("/cards/{card_id}/projects")
+async def card_projects(card_id: str, repository=Depends(get_repository)):
+    return await checked_async(lambda: catalog_state(repository, card_id))
+
+
+def refresh_catalog(repository, card, source):
+    settings = Settings.from_env()
+    settings.use_news_search = settings.use_aggregators = settings.use_cache = settings.use_sqlite = False
+    settings.fetch_bios = settings.rector_lookup = False
+    settings.use_sber_projects = source == "sber"
+    settings.fetch_item_pages = settings.enable_playwright = True
+    settings.max_items_per_section = max(75, settings.max_items_per_section)
+    settings.max_item_documents = min(5, settings.max_item_documents)
+    settings.max_total_requests = min(20, settings.max_total_requests)
+    settings.timeout = min(10, settings.timeout)
+    settings.max_retries = min(2, settings.max_retries)
+    parser = UniversityParser(settings, client=HttpClient(settings, session=public_site_session()))
+    try:
+        projects, warnings = parser.project_catalog(card["website"], card["name"], sber=source == "sber")
+        repository.save_project_catalog(None if source == "sber" else card["id"], projects, warnings)
+        return repository.project_catalog(card["id"])
+    finally:
+        parser.close()
+
+
+def catalog_job(repository, card, source, key):
+    try:
+        refresh_catalog(repository, card, source)
+    except WorkflowError:
+        LOGGER.info("Card removed during catalogue refresh")
+    except Exception:
+        LOGGER.exception("Catalogue refresh failed")
+        repository.save_project_catalog(None if source == "sber" else card["id"], [],
+                                        ["Не удалось обновить каталог. Повторите позже."])
+    finally:
+        with _catalog_lock:
+            _catalog_jobs.discard(key)
+
+
+@router.post("/cards/{card_id}/projects/{source}", status_code=202)
+async def refresh_card_projects(card_id: str, source: Literal["university", "sber"], background: BackgroundTasks,
+                                repository=Depends(get_repository)):
+    card = await checked_async(lambda: repository.card(card_id))
+    key = "sber" if source == "sber" else card_id
+    with _catalog_lock:
+        if key not in _catalog_jobs:
+            _catalog_jobs.add(key)
+            background.add_task(catalog_job, repository, card, source, key)
+    return catalog_state(repository, card_id)
+
+
 @router.get("/cards/{card_id}/history")
 async def history(card_id: str, repository=Depends(get_repository)):
     await checked_async(lambda: repository.card(card_id))
@@ -885,11 +988,16 @@ async def refresh(card_id: str, payload: RefreshRequest, background: BackgroundT
     for source_url in [payload.leadership_url, payload.biography_url, *payload.institution_urls, *[source.url for source in payload.pdf_sources]]:
         if source_url is None:
             continue
+        try:
+            public_url(str(source_url))
+        except ValueError:
+            raise HTTPException(422, "public_website_required") from None
         host = (urlsplit(card["website"]).hostname or "").removeprefix("www.")
         source_host = (source_url.host or "").removeprefix("www.")
         if source_host != host and not source_host.endswith("." + host):
             raise HTTPException(422, "leadership_source_must_belong_to_official_domain")
-    source_options = {"biography_url": str(payload.biography_url) if payload.biography_url else None,
+    source_options = {"public_site_only": True,
+                      "biography_url": str(payload.biography_url) if payload.biography_url else None,
                       "institution_urls": [str(url) for url in payload.institution_urls],
                       "pdf_sources": [source.model_dump(mode="json") for source in payload.pdf_sources],
                       "include_institution": payload.include_institution or bool(payload.institution_urls or payload.pdf_sources)}
