@@ -115,7 +115,7 @@ POST /api/v1/ai/cards/intake
 для остальных сайтов разделы ищутся автоматически по меню, ссылкам,
 `sitemap.xml` и ключевым словам.
 
-## Проверка проектов
+## Проверка проектов и новостей
 
 Пример запуска из `backend/` в PowerShell. Лимит 75 позволяет увидеть все
 подпроекты в проверенной выборке ВШЭ. По умолчанию парсер оставляет до
@@ -124,6 +124,7 @@ POST /api/v1/ai/cards/intake
 ```powershell
 $env:PARSER_MAX_ITEMS = "75"
 python -m parser.main --profile hse --sections projects --playwright --no-aggregators --no-news-search --no-rector-lookup --no-bios --no-cache --max-item-docs 5
+python -m parser.main --profile urfu --sections news --no-aggregators --no-news-search --playwright --news-url "https://corp.cnews.ru/news/line/2026-07-07_airisberbank_i_urfu_otkryli"
 ```
 
 Файл `*_projects_<timestamp>.json` содержит списки `projects` и
@@ -146,6 +147,10 @@ python -m parser.main --profile hse --sections projects --playwright --no-aggreg
   `date` — дата публикации материала, `collected_at` — дата получения
   исходной страницы. Для копии из кэша сохраняется исходное время загрузки.
   В `url` записана ссылка на объект, в `source_url` и `source_urls` — источники.
+* При недоступности поиска можно повторить `--news-url URL` для нескольких
+  публикаций. Ссылки проверяются и с `--no-news-search`. Проверяется
+  присутствие в тексте Сбера, названия вуза и признаков сотрудничества.
+  Для новости сохраняются `url`, `source`, `date` и `collected_at`.
 
 ## OCR для PDF
 
@@ -178,12 +183,16 @@ foreach ($lang in 'rus','eng') {
 
 ## Агрегаторы, фото ректора и новости о Сбере
 
-- `curl_cffi` с TLS-отпечатком Chrome; при 403/Cloudflare и флаге
-  `--playwright` подключается браузерный stealth-рендеринг.
+- Для временных ошибок HTTP 408, 429, 500, 502, 503 и 504 действуют
+  `PARSER_RETRIES` и экспоненциальная задержка `PARSER_BACKOFF`. Парсер
+  учитывает `Retry-After` в секундах и в формате HTTP-даты. При ожидании
+  дольше минуты текущий запрос откладывается. При 401, 403 и CAPTCHA
+  содержимое не сохраняется как документ. При доступной старой копии парсер
+  указывает её возраст через исходную дату и `metadata.cache_status=stale`.
+  Для ошибок TLS и JS-страниц можно включить `--playwright`.
 - Вузопедия и Поступи.Онлайн дают паспорт: город, статус, общежитие, военную
   кафедру, факультеты и специальности. Если поиск Вузопедии закрыт проверкой
-  «вы не бот», карточка вуза ищется через обычный поисковик; саму проверку
-  проходит только браузер (`--playwright` и `python -m playwright install chromium`).
+  «вы не бот», карточка вуза ищется через обычный поисковик.
 - Для ректора извлекается прямая ссылка на фото (`img`, CSS `background-image`,
   `og:image`), статус (ректор / и.о.), телефон и email приёмной.
 - Новости о сотрудничестве со Сбером ищутся по запросам

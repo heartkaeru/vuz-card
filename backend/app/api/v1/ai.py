@@ -115,7 +115,7 @@ def get_collector():
                 include_institution=False, public_site_only=False, cancel_event=None):
         settings = Settings.from_env()
         # The LLM needs source documents from the official site, including on refresh.
-        settings.max_retries = 1
+        settings.max_retries = min(settings.max_retries, 2)
         settings.timeout = min(settings.timeout, 20)
         settings.max_total_requests = min(settings.max_total_requests, 30)
         settings.fetch_item_pages = False

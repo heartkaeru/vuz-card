@@ -23,7 +23,7 @@ from xml.etree import ElementTree
 from bs4 import BeautifulSoup
 from logging_config import describe_error
 
-from .models import NewsMention
+from .models import NewsMention, SourceDocument
 from .stealth import StealthFetcher
 from .utils import normalize_whitespace, parse_date
 
@@ -52,7 +52,7 @@ BANK_BRANCH_RE = re.compile(
     r"отделени|филиал|банкомат|режим работы|адрес|офис|отделения",
     re.IGNORECASE,
 )
-SBER_RE = re.compile(r"сбер|sber", re.IGNORECASE)
+SBER_RE = re.compile(r"(?<![а-яёa-z])(?:сбер(?!еж|ег)|sber)", re.IGNORECASE)
 NEWS_MARKER_RE = re.compile(
     r"открыл|подписал|заключил|запустил|созда|представ|договорил|"
     r"объедин|сотруднич|лаборатор|кампус|грант|проект|олимпиад|"
@@ -259,7 +259,7 @@ class NewsSearch:
         except Exception:  # noqa: BLE001 - дата не критична
             return None
         status = getattr(response, "status_code", 200) or 0
-        if not response.text or not 200 <= status < 400:
+        if not response.text or not 200 <= status < 400 or StealthFetcher.looks_blocked(status, response.text):
             return None
         from .cleaner import HTMLCleaner
 
@@ -269,6 +269,18 @@ class NewsSearch:
         if published.date() > datetime.now(timezone.utc).date() + timedelta(days=1):
             return None
         return published.date().isoformat()
+
+    @staticmethod
+    def from_document(doc: SourceDocument, name: str, short_name: str) -> NewsMention | None:
+        text = " ".join(doc.text.split())[:3000]
+        date = doc.published_at.date().isoformat() if doc.published_at else None
+        hit = SearchHit(doc.title, doc.url, text, date, "publication", "")
+        if not text or not SBER_RE.search(f"{doc.title} {text}") or not NewsSearch._relevant(hit, name, short_name):
+            return None
+        match = SBER_RE.search(text)
+        start = max(0, match.start() - 100) if match else 0
+        return NewsMention(title=doc.title, url=doc.url, snippet=text[start:start + 300],
+                           date=date, collected_at=doc.retrieved_at, source=hit.source)
 
     @staticmethod
     def _queries(name: str, short_name: str) -> list[str]:
@@ -351,7 +363,7 @@ class NewsSearch:
             f"https://yandex.ru/search/?text={quote(query)}",
             timeout=self.timeout,
         )
-        if not response.text or _blocked(response):
+        if _blocked(response) or not response.text:
             return []
         return self._parse_yandex_html(response.text, query)
 
@@ -486,7 +498,7 @@ class NewsSearch:
             f"https://www.google.com/search?q={quote(query)}&hl=ru&num=10",
             timeout=self.timeout,
         )
-        if not response.text or _blocked(response):
+        if _blocked(response) or not response.text:
             return []
         return self._parse_google_html(response.text, query)
 
@@ -540,7 +552,7 @@ class NewsSearch:
             f"https://html.duckduckgo.com/html/?q={quote(query)}",
             timeout=self.timeout,
         )
-        if not response.text or _blocked(response):
+        if _blocked(response) or not response.text:
             return []
         soup = BeautifulSoup(response.text, "lxml")
         hits: list[SearchHit] = []
@@ -572,7 +584,7 @@ class NewsSearch:
             f"https://www.bing.com/news/search?q={quote(query)}&format=rss",
             timeout=self.timeout,
         )
-        if not response.text:
+        if _blocked(response) or not response.text:
             return []
         try:
             root = ElementTree.fromstring(response.text)
@@ -606,7 +618,7 @@ class NewsSearch:
             f"https://search.yahoo.com/search?p={quote(query)}",
             timeout=self.timeout,
         )
-        if not response.text:
+        if _blocked(response) or not response.text:
             return []
         soup = BeautifulSoup(response.text, "lxml")
         hits: list[SearchHit] = []
@@ -641,7 +653,7 @@ class NewsSearch:
             f"https://www.bing.com/search?q={quote(query)}&setlang=ru",
             timeout=self.timeout,
         )
-        if not response.text or _blocked(response):
+        if _blocked(response) or not response.text:
             return []
         soup = BeautifulSoup(response.text, "lxml")
         hits: list[SearchHit] = []

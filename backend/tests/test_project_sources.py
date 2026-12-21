@@ -8,6 +8,7 @@ import pytest
 from parser.cleaner import HTMLCleaner
 from parser.config import SectionSpec, Settings
 from parser.main import UniversityParser, save_results
+from parser.news_search import NewsSearch
 from parser.models import Project, UniversityData, UniversityInfo
 from parser.sber_projects import ACADEMY, AGENT, DEGREES, EDUTORIA, SCHOOL, collect_sber_projects
 
@@ -103,6 +104,42 @@ def test_program_directory_inside_header_requires_institution_link(parser):
     parser._parse_projects(doc, BeautifulSoup(html, "lxml"),
                            SectionSpec(name="projects", url=URL, attribution_pattern="РГГУ"))
     assert not parser._projects and any("не подтверждено" in message for message in parser._warnings)
+
+
+def test_publication_is_not_project_start_and_unrelated_news_is_ignored(parser):
+    parse(parser, """<main><article><h2><a href="/news/1">Сбер и вуз запустили проект «Университет»</a></h2>
+      <time datetime="2026-03-12"></time><p>Соглашение подписали 18 января 2026.</p></article>
+      <article><h2><a href="/news/2">Сбер изменил тарифы в офисе</a></h2></article></main>""", "news")
+    news, = parser._news_mentions
+    assert (news.url, news.date, news.collected_at) == ("https://example.ru/news/1", "2026-03-12", STAMP)
+    project, = parser._projects
+    assert project.date == news.date
+    assert project.start_date is project.end_date is project.period is None
+
+
+def test_news_date_from_article_metadata_and_visible_header():
+    for html in ('<span class="chrome_a20_metaItem">03 Июн 2026</span>',
+                 '<script type="application/ld+json">{"datePublished":"2026-06-03"}</script>'):
+        assert HTMLCleaner._published_at(BeautifulSoup(html, "lxml")).date().isoformat() == "2026-06-03"
+    assert HTMLCleaner._published_at(BeautifulSoup(
+        '<main><time datetime="2026-06-03"></time><time datetime="2025-01-02"></time></main>', "lxml")) is None
+
+
+def test_direct_news_works_without_search_and_checks_institution(parser, monkeypatch):
+    parser.settings.news_urls = (URL, URL)
+    parser._university_name = "Уральский федеральный университет"
+    parser._short_name = "УрФУ"
+    html = """<title>Сбер и УрФУ запустили лабораторию</title>
+        <main><span class="news-date">12.03.2026</span><p>УрФУ и Сбер подписали соглашение о сотрудничестве.</p></main>"""
+    monkeypatch.setattr(parser, "_fetch_raw", lambda url, section: (
+        html, URL, "text/html", {"retrieved_at": STAMP.isoformat()}, True))
+    parser._enrich_news_mentions()
+    article, = parser._news_mentions
+    assert article.date == "2026-03-12" and article.collected_at == STAMP
+    assert article.url == URL and article.source == "publication"
+    doc = HTMLCleaner().to_document(html, url=URL)
+    assert NewsSearch.from_document(doc, "Томский политехнический университет", "ТПУ") is None
+    assert not parser._documents
 
 
 def test_catalog_is_separate_and_has_coverage(tmp_path):

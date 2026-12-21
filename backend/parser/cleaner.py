@@ -1057,18 +1057,25 @@ class HTMLCleaner:
                 parsed = _parse_datetime(match.group(1))
                 if parsed:
                     return parsed
-        time_node = soup.select_one("article time, main time, [itemprop~='datePublished']")
-        if time_node is None:
-            times = soup.find_all("time")
-            # Одна-единственная дата на странице — дата публикации. Если их
-            # несколько (лента, часы в шапке), выбрать верную нельзя.
-            time_node = times[0] if len(times) == 1 else None
+        times = soup.select("time:not([itemprop~='startDate']):not([itemprop~='endDate']):not([itemprop~='dateModified'])")
+        time_node = times[0] if len(times) == 1 else None
         if time_node:
             parsed = _parse_datetime(
                 time_node.get("datetime") or time_node.get_text(" ", strip=True)
             )
             if parsed:
                 return parsed
+        # A visible date near the article heading can be the only timestamp.
+        # Never use the first of several dates from a list of publications.
+        dates = set()
+        for node in soup.select(".news-date, .article-date, .post-date, .date, [class*='_metaItem'], [data-published]"):
+            value = node.get("data-published") or node.get_text(" ", strip=True)
+            if len(value) <= 48 and re.search(r"\b20\d{2}\b", value):
+                parsed = _parse_datetime(value)
+                if parsed:
+                    dates.add(parsed)
+        if len(dates) == 1:
+            return dates.pop()
         return None
 
     @staticmethod

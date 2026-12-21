@@ -319,6 +319,7 @@ class NewsMention(BaseModel):
     url: str
     snippet: str = ""
     date: Optional[str] = None
+    collected_at: datetime = Field(default_factory=utc_now)
     source: str = ""
     query: str = ""
 

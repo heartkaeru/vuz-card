@@ -101,6 +101,7 @@ class Settings:
     aggregator_sources: str = "vuzopedia,postupi"
     aggregator_url: str = ""
     use_news_search: bool = True
+    news_urls: tuple[str, ...] = ()
     use_sber_projects: bool = True
     rector_lookup: bool = True
     search_engine: str = "auto"
